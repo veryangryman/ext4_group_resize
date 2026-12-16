@@ -1,0 +1,21 @@
+[package]
+name = "ext4-group-analyze"
+version = "0.32.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+default-run = "ext4-group-analyze"
+description = "Read-only inode density analysis for local ext4 images"
+
+[features]
+converter = []
+device = ["converter"]
+
+[[bin]]
+name = "ext4-group-convert"
+path = "src/convert.rs"
+required-features = ["converter"]
+test = false
+
+[profile.release]
+overflow-checks = true

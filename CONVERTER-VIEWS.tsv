@@ -1,0 +1,55 @@
+scope	build	trial	part	seconds	pct_views	pct_scope	views_seconds	scope_seconds
+apply	old	0	objects	2.336	25.33	15.39	9.224	15.180
+apply	old	0	source_manifest	2.061	22.34	13.58	9.224	15.180
+apply	old	0	target	2.011	21.80	13.25	9.224	15.180
+apply	old	0	source	1.514	16.41	9.97	9.224	15.180
+apply	old	0	target_manifest	0.883	9.57	5.82	9.224	15.180
+apply	old	0	current	0.390	4.23	2.57	9.224	15.180
+apply	old	0	pairs	0.021	0.23	0.14	9.224	15.180
+apply	old	0	setup	0.008	0.09	0.05	9.224	15.180
+apply	old	0	finish	0.000	0.00	0.00	9.224	15.180
+apply	new	1	target	1.945	27.12	14.81	7.173	13.132
+apply	new	1	source_manifest	1.781	24.83	13.56	7.173	13.132
+apply	new	1	source	1.472	20.52	11.21	7.173	13.132
+apply	new	1	objects	0.983	13.70	7.49	7.173	13.132
+apply	new	1	target_manifest	0.573	7.99	4.36	7.173	13.132
+apply	new	1	current	0.390	5.44	2.97	7.173	13.132
+apply	new	1	pairs	0.021	0.29	0.16	7.173	13.132
+apply	new	1	setup	0.008	0.11	0.06	7.173	13.132
+apply	new	1	finish	0.000	0.00	0.00	7.173	13.132
+apply	new	2	target	1.966	27.38	14.93	7.180	13.166
+apply	new	2	source_manifest	1.762	24.54	13.38	7.180	13.166
+apply	new	2	source	1.465	20.40	11.13	7.180	13.166
+apply	new	2	objects	0.993	13.83	7.54	7.180	13.166
+apply	new	2	target_manifest	0.577	8.04	4.38	7.180	13.166
+apply	new	2	current	0.390	5.43	2.96	7.180	13.166
+apply	new	2	pairs	0.021	0.29	0.16	7.180	13.166
+apply	new	2	setup	0.006	0.08	0.05	7.180	13.166
+apply	new	2	finish	0.000	0.00	0.00	7.180	13.166
+apply	old	3	objects	2.270	25.09	15.13	9.048	15.004
+apply	old	3	source_manifest	2.040	22.55	13.60	9.048	15.004
+apply	old	3	target	1.957	21.63	13.04	9.048	15.004
+apply	old	3	source	1.484	16.40	9.89	9.048	15.004
+apply	old	3	target_manifest	0.867	9.58	5.78	9.048	15.004
+apply	old	3	current	0.402	4.44	2.68	9.048	15.004
+apply	old	3	pairs	0.021	0.23	0.14	9.048	15.004
+apply	old	3	setup	0.007	0.08	0.05	9.048	15.004
+apply	old	3	finish	0.000	0.00	0.00	9.048	15.004
+cycle-commit	old		objects	4.562	24.90	6.61	18.322	69.022
+cycle-commit	old		target	3.951	21.56	5.72	18.322	69.022
+cycle-commit	old		source_manifest	4.208	22.97	6.10	18.322	69.022
+cycle-commit	old		source	3.006	16.41	4.36	18.322	69.022
+cycle-commit	old		target_manifest	1.753	9.57	2.54	18.322	69.022
+cycle-commit	old		current	0.785	4.28	1.14	18.322	69.022
+cycle-commit	old		pairs	0.042	0.23	0.06	18.322	69.022
+cycle-commit	old		setup	0.015	0.08	0.02	18.322	69.022
+cycle-commit	old		finish	0.000	0.00	0.00	18.322	69.022
+cycle-commit	new		target	3.869	27.19	6.17	14.232	62.721
+cycle-commit	new		source_manifest	3.531	24.81	5.63	14.232	62.721
+cycle-commit	new		source	2.937	20.64	4.68	14.232	62.721
+cycle-commit	new		objects	1.942	13.65	3.10	14.232	62.721
+cycle-commit	new		target_manifest	1.122	7.88	1.79	14.232	62.721
+cycle-commit	new		current	0.772	5.42	1.23	14.232	62.721
+cycle-commit	new		pairs	0.043	0.30	0.07	14.232	62.721
+cycle-commit	new		setup	0.016	0.11	0.03	14.232	62.721
+cycle-commit	new		finish	0.000	0.00	0.00	14.232	62.721
