@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/ioctl.h>
+#include <sys/statvfs.h>
 #include <linux/fs.h>
 #include <ext2fs/ext2fs.h>
 
@@ -20,6 +21,14 @@ int egr_device_geometry(int fd, uint64_t *bytes, uint64_t *seq, int *sector)
 int egr_index_dir(const char *path)
 {
     return open(path, O_DIRECTORY | O_PATH | O_CLOEXEC);
+}
+
+int egr_available_bytes(int fd, uint64_t *bytes)
+{
+    struct statvfs info;
+    if (fstatvfs(fd, &info))
+        return -1;
+    return __builtin_mul_overflow(info.f_bavail, info.f_frsize, bytes) ? -1 : 0;
 }
 
 int egr_tmpfile(int dirfd)

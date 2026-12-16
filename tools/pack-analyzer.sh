@@ -13,17 +13,20 @@ set -o pipefail
 kit=/tmp/ext4-archive
 mkdir -p "$kit/source"
 cp -R src native Cargo.toml Cargo.lock build.rs "$kit/source/"
-cp tools/archive-report.py tests/index-cost.py LICENSE "$kit/"
+cp tools/build-standalone.sh "$kit/source/"
+cp LICENSE "$kit/"
 cp tools/ARCHIVE.md "$kit/README.md"
+cd "$kit/source"
+bash build-standalone.sh
 cd "$kit"
-cargo build --manifest-path source/Cargo.toml --locked --offline --release --bin ext4-group-analyze
-cp /tmp/build/release/ext4-group-analyze .
-./ext4-group-analyze --version
-python3 -I archive-report.py --help >/dev/null
+cp /tmp/build/x86_64-unknown-linux-gnu/release/ext4-group-analyze .
+cp ext4-group-analyze /tmp/out/
 find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS
 cd /tmp
 tar --owner=0 --group=0 --numeric-owner -czf out/ext4-archive.tar.gz ext4-archive
 cd out
+sha256sum ext4-group-analyze | tee ext4-group-analyze.sha256
+echo "$OUTDIR/ext4-group-analyze"
 sha256sum ext4-archive.tar.gz | tee ext4-archive.tar.gz.sha256
 echo "$OUTDIR/ext4-archive.tar.gz"
 LAB

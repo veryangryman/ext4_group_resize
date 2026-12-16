@@ -62,6 +62,23 @@ pub fn stage<T>(dir: &File, discard: bool, run: impl FnOnce() -> Result<T>) -> R
         out: open()?,
         err: open()?,
     };
+    redirect(pending, run)
+}
+
+// A named archive report uses the same streams as normal CLI output.
+// It never runs the anonymous two-pass --scratch-blocks=auto mode.
+pub fn capture(out: File, err: File, run: impl FnOnce() -> Result<()>) -> Result<()> {
+    redirect(
+        Staged {
+            out: Some(out),
+            err: Some(err),
+        },
+        run,
+    )
+    .map(|_| ())
+}
+
+fn redirect<T>(pending: Staged, run: impl FnOnce() -> Result<T>) -> Result<(T, Staged)> {
     assert!(STAGED.replace(Some(pending)).is_none());
     let result = run();
     let pending = STAGED.take().unwrap();

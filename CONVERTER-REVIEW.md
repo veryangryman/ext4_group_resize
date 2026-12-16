@@ -58,7 +58,7 @@ for ipg in 512 896; do
 done
 ext4-group-analyze --image "$image" --ipg 512,896 --inode-policy=full \
     --write-set --memory-gib 16 --index-dir "$scratch" --stats > plans.txt &&
-    python3 -I tests/index-cost.py --memory-gib 16 < plans.txt
+    ext4-group-analyze --index-cost plans.txt --memory-gib 16
 ```
 
 Сначала сверить признаки, число групп, ограничения роста и закреплённых
@@ -382,7 +382,7 @@ inode. Оно не определяет размер начального рез
 
 Пусть W — число блоков redo, U — число блоков undo, R — число пар
 изменённых номеров. Для непустого плана при доступном буфере B ≥ 8 байт
-[оценка](tests/index-cost.py) предполагает успешное выделение памяти.
+[оценка](src/archive/cost.rs) предполагает успешное выделение памяти.
 
 ```text
 I = 1 + ceil(W / 46) + ceil(R / 512)         страниц индекса

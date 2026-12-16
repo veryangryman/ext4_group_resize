@@ -10,6 +10,8 @@ exec bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev \
 set -o pipefail
 cargo build --locked --offline --features device --release
 cost=$PWD/tests/index-cost.py
+# Keep the old scripts as an independent reference for the report preset.
+cp tools/archive-report.py tests/index-cost.py /tmp/target/release/
 cd /tmp
 img=source.img
 truncate -s $(((72*32768-3206)*4096)) "$img"
@@ -96,6 +98,30 @@ Path('scratch').mkdir(mode=0o700)
 external = run(analyze, '--image', source, '--ipg', '512,896', '--inode-policy=full',
                '--index-dir', 'scratch', '--write-set', '--memory-gib', '16', '--stats')
 combined = run('python3', '-I', sys.argv[1], data=external.encode()).splitlines()
+assert run(analyze, '--index-cost', '-', data=external.encode()).splitlines() == combined
+stamp = source.stat().st_ctime_ns
+for mode in ([], ['--geometry-only']):
+    reports = []
+    for command in (['python3', '-I', 'target/release/archive-report.py'], [analyze]):
+        args = ['--image', source, '--work-dir', 'scratch', '--memory-gib', '16', *mode]
+        directory = Path(run(*command, *args).splitlines()[0].split()[-1])
+        assert directory.stat().st_mode & 0o777 == 0o700
+        assert {f.name for f in directory.iterdir()} == {'summary.txt', 'report.txt', 'stats.txt'}
+        assert all(f.stat().st_mode & 0o777 == 0o600 for f in directory.iterdir())
+        assert (directory / 'stats.txt').stat().st_size > 0
+        reports.append([(directory / name).read_bytes() for name in ('report.txt', 'summary.txt')])
+    assert reports[0] == reports[1]
+    if not mode:
+        result = run(analyze, '--index-cost', directory / 'report.txt', '--memory-gib', '32')
+        assert result == run('python3', '-I', sys.argv[1], '--memory-gib', '32', data=reports[0][0])
+assert source.stat().st_ctime_ns == stamp
+Path('broken.img').write_bytes(bytes(4096))
+failed = sp.run([analyze, '--image', 'broken.img', '--work-dir', 'scratch'], capture_output=True)
+assert failed.returncode != 0
+partial = Path(failed.stdout.decode().splitlines()[0].split()[-1])
+assert {f.name for f in partial.iterdir()} == {'report.partial', 'stats.txt'}
+assert 'analysis failed' in (partial / 'stats.txt').read_text()
+print('Native archive reports match the reference')
 for ipg in (512, 896):
     for mode in ('hybrid', 'full'):
         run('cp', '--sparse=always', source, live)

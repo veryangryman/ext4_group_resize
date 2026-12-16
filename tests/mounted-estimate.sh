@@ -8,20 +8,12 @@ exec bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev \
     --setenv CARGO_NET_OFFLINE true --setenv LC_ALL C \
     --setenv PATH "$PATH:/usr/sbin:/usr/bin:/bin" /bin/bash -seu <<'LAB'
 set -o pipefail
-cargo build --locked --offline --release --bin ext4-group-analyze
-mkdir -p /tmp/rd/{bin,dev,proc,sys,mnt,etc,work,tmp,usr/lib}
-cp tools/archive-report.py tests/index-cost.py /tmp/rd/
+bash tools/build-standalone.sh
+mkdir -p /tmp/rd/{bin,dev,proc,sys,mnt,etc,work,tmp,full}
 cd /tmp
-cp target/release/ext4-group-analyze rd/
+cp target/x86_64-unknown-linux-gnu/release/ext4-group-analyze rd/
 cp /usr/bin/busybox rd/bin
 ln -s busybox rd/bin/sh
-cp -L /usr/bin/python3 rd/bin/python3
-cp -R /usr/lib/python3.13 rd/usr/lib/
-ln -s usr/lib rd/lib
-for lib in $(ldd rd/ext4-group-analyze rd/bin/python3 | awk '/=> \// {print $3}'); do
-    cp -L --parents "$lib" rd/
-done
-cp -L --parents /lib64/ld-linux-x86-64.so.2 rd/
 k=6.12.63+deb13-amd64
 for m in crypto/crc32c_generic lib/crc16 fs/mbcache fs/jbd2/jbd2 fs/ext4/ext4 drivers/block/virtio_blk; do
     xz -dc /lib/modules/$k/kernel/$m.ko.xz > rd/${m##*/}.ko
@@ -45,7 +37,7 @@ freei <3001> 2799
 DEBUG
 e2fsck -fy src.img >repair.log 2>&1 || test "$?" = 1
 e2fsck -fn src.img
-target/release/ext4-group-analyze --image src.img --ipg 512,896 >offline
+rd/ext4-group-analyze --image src.img --ipg 512,896 >offline
 grep 'above_limit=' offline
 test "$(awk -F'[= ]+' '/above_limit=/ {print $3}' offline | xargs)" = "3 2"
 truncate -s 385M disk.img
@@ -69,6 +61,7 @@ ln -s /dev/vda1 /dev/disk/by-partuuid/6ad41591-01
 set -- --device /dev/vda1 --expect-uuid 01234567-89ab-cdef-8123-0123456789ab --expect-partuuid 6ad41591-01
 if /ext4-group-analyze "$@" --mounted-estimate --ipg 512; then exit 1; fi
 mount -t ext4 -o rw /dev/vda1 /mnt
+if /ext4-group-analyze "$@" --work-dir /mnt --mounted-estimate; then exit 1; fi
 if /ext4-group-analyze "$@" --ipg 512; then exit 1; fi
 if /ext4-group-analyze "$@" --mounted-estimate --ipg 512 --write-set; then exit 1; fi
 if /ext4-group-analyze --device /dev/vda1 --expect-uuid 11234567-89ab-cdef-8123-0123456789ab \
@@ -76,7 +69,7 @@ if /ext4-group-analyze --device /dev/vda1 --expect-uuid 11234567-89ab-cdef-8123-
 # Writes to an existing file leave the occupied inode set unchanged.
 (while true; do echo record >> /mnt/one; sleep 0.01; done) &
 writer=$!
-python3 -I /archive-report.py "$@" --work-dir /work --mounted-estimate || {
+/ext4-group-analyze "$@" --work-dir /work --mounted-estimate || {
     cat /work/*/stats.txt
     exit 1
 }
@@ -95,6 +88,12 @@ umount /mnt
 /ext4-group-analyze "$@" --ipg 512,896 >/after
 grep -q 'above_limit=3 ' /after
 grep -q 'above_limit=2 ' /after
+mount -t tmpfs tmpfs /full
+/ext4-group-analyze "$@" --work-dir /full --memory-gib 1 || {
+    cat /full/*/stats.txt
+    exit 1
+}
+grep -q 'structural_passes=' /full/*/summary.txt
 # Start appending new files before sampling. Exact totals can change.
 mount -t ext4 -o rw /dev/vda1 /mnt
 (
@@ -129,5 +128,6 @@ grep -q '^MOUNTED-PASS$' guest.log || { tail -55 guest.log; exit 1; }
 grep -F 'analysis failed: block device mounted' guest.log
 grep -F 'analysis failed: ext4 mount not visible' guest.log
 grep -F 'analysis failed: filesystem UUID mismatch' guest.log
+grep -F 'work directory on source device' guest.log
 grep -E '^(ipg=|stage=|elapsed_ms=|MOUNTED-PASS)' guest.log
 LAB

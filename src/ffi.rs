@@ -51,6 +51,7 @@ type Handle = *mut c_void;
 unsafe extern "C" {
     fn egr_device_geometry(fd: c_int, bytes: *mut u64, seq: *mut u64, sector: *mut c_int) -> c_int;
     fn egr_index_dir(path: *const std::ffi::c_char) -> c_int;
+    fn egr_available_bytes(fd: c_int, bytes: *mut u64) -> c_int;
     fn egr_tmpfile(dirfd: c_int) -> c_int;
     fn ext2fs_crc32c_le(seed: u32, data: *const u8, len: usize) -> u32;
     fn ext2fs_descriptor_block_loc2(fs: Handle, group_block: u64, index: u32) -> u64;
@@ -92,6 +93,12 @@ pub fn index_dir(path: &std::path::Path) -> Result<File> {
         ));
     }
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub fn available_bytes(dir: &File) -> Option<u64> {
+    let mut bytes = 0;
+    // SAFETY: the borrowed descriptor and output slot live through fstatvfs.
+    (unsafe { egr_available_bytes(dir.as_raw_fd(), &mut bytes) } == 0).then_some(bytes)
 }
 
 pub fn temporary(dir: &File) -> Result<File> {

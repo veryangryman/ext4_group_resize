@@ -2,6 +2,7 @@
 #![deny(unsafe_code)]
 #[macro_use]
 mod output;
+mod archive;
 mod device;
 #[allow(unsafe_code)]
 mod ffi;
@@ -43,6 +44,15 @@ const USAGE: &str = "ext4-group-analyze --image FILE [--ipg P[,P...]] [--target-
                    [--write-set] [--write-map]
                    [--plan-journal] [--journal-map] [--scratch-blocks S|auto]
                    [--journal-tail START..END] [--journal-grid fifths|quarters|thirds|auto]
+ext4-group-analyze (--image FILE | --device NODE --expect-uuid UUID [--expect-partuuid PARTUUID])
+                   --work-dir DIR [--mounted-estimate | --geometry-only] [--ipg P[,P...]]
+                   [--target-blocks N] [--memory-gib N]
+ext4-group-analyze --index-cost FILE [--memory-gib N]
+--work-dir creates a private ext4-report-* directory with summary.txt, report.txt and stats.txt.
+Archive defaults: --ipg 512,896 --target-blocks 150397018868. Offline: compare hybrid/full
+using anonymous temporary indexes in DIR. --geometry-only skips planning. Mounted devices
+require --mounted-estimate (no planning, temporary indexes or --memory-gib).
+--index-cost reads a saved --write-set report (use - for stdin) without opening the volume.
 ext4-group-analyze --device NODE --expect-uuid UUID [--expect-partuuid PARTUUID]
                    --mounted-estimate --ipg P[,P...] [--target-blocks N] [--stats]
 ext4-group-analyze --image FILE --estimate-memory [--ipg P[,P...]] [--memory-gib N] [--map-memory-mib N]
@@ -103,6 +113,9 @@ Exit 0: report produced (check each candidate), 1: analysis or output failed, 2:
 struct Options {
     image: PathBuf,
     device: Option<device::Selection>,
+    work_dir: Option<PathBuf>,
+    geometry_only: bool,
+    index_cost: Option<PathBuf>,
     mounted: bool,
     ipgs: Vec<u32>,
     target: Option<u64>,
@@ -136,6 +149,25 @@ struct Options {
     verify: Option<Verify>,
     seed: Option<[u8; 16]>,
     expected: Option<[u8; 32]>,
+}
+
+impl Options {
+    fn request_stage(&mut self, text: &str) {
+        self.inventory = true;
+        self.block_map |= text == "--block-map";
+        self.journal |= matches!(text, "--plan-journal" | "--journal-map");
+        self.journal_map |= text == "--journal-map";
+        self.write_set |= self.journal || matches!(text, "--write-set" | "--write-map");
+        self.write_map |= text == "--write-map";
+        self.build_links |= self.write_set || matches!(text, "--build-links" | "--link-map");
+        self.link_map |= text == "--link-map";
+        self.build |= self.build_links || matches!(text, "--build-tables" | "--group-map");
+        self.group_map |= text == "--group-map";
+        self.assign |= self.build || matches!(text, "--plan-inodes" | "--inode-map");
+        self.inode_map |= text == "--inode-map";
+        self.plan |= self.assign || matches!(text, "--plan-tables" | "--table-map");
+        self.table_map |= text == "--table-map";
+    }
 }
 
 fn block_range<T: std::str::FromStr + PartialOrd>(
@@ -173,6 +205,10 @@ fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Op
         if key != "--reserve-range" && !seen.insert(key.to_owned()) {
             return Err(format!("duplicate {key}"));
         }
+        if text == "--geometry-only" {
+            opts.geometry_only = true;
+            continue;
+        }
         if text == "--mounted-estimate" {
             opts.mounted = true;
             continue;
@@ -202,26 +238,24 @@ fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Op
                 | "--plan-journal"
                 | "--journal-map"
         ) {
-            opts.inventory = true;
-            opts.block_map |= text == "--block-map";
-            opts.journal |= matches!(text, "--plan-journal" | "--journal-map");
-            opts.journal_map |= text == "--journal-map";
-            opts.write_set |= opts.journal || matches!(text, "--write-set" | "--write-map");
-            opts.write_map |= text == "--write-map";
-            opts.build_links |= opts.write_set || matches!(text, "--build-links" | "--link-map");
-            opts.link_map |= text == "--link-map";
-            opts.build |= opts.build_links || matches!(text, "--build-tables" | "--group-map");
-            opts.group_map |= text == "--group-map";
-            opts.assign |= opts.build || matches!(text, "--plan-inodes" | "--inode-map");
-            opts.inode_map |= text == "--inode-map";
-            opts.plan |= opts.assign || matches!(text, "--plan-tables" | "--table-map");
-            opts.table_map |= text == "--table-map";
+            opts.request_stage(text);
             continue;
         }
         let v = inline
             .map(Into::into)
             .or_else(|| args.next())
             .ok_or_else(|| format!("missing value for {key}"))?;
+        if matches!(key, "--index-cost" | "--work-dir") {
+            if v.is_empty() {
+                return Err(format!("empty path for {key}"));
+            }
+            if key == "--index-cost" {
+                opts.index_cost = Some(v.into());
+            } else {
+                opts.work_dir = Some(v.into());
+            }
+            continue;
+        }
         if key == "--index-dir" {
             if v.is_empty() {
                 return Err("empty index directory".into());
@@ -308,6 +342,52 @@ fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Op
         seen.insert("--image".to_owned());
     } else if uuid.is_some() || part.is_some() {
         return Err("device identity requires --device".into());
+    }
+    if opts.index_cost.is_some() {
+        if seen
+            .iter()
+            .any(|k| !matches!(k.as_str(), "--index-cost" | "--memory-gib"))
+        {
+            return Err("--index-cost accepts only a report path and --memory-gib".into());
+        }
+        return Ok(Some(opts));
+    }
+    if opts.work_dir.is_some() {
+        if opts.image.as_os_str().is_empty()
+            || opts.target == Some(0)
+            || seen.iter().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "--image"
+                        | "--work-dir"
+                        | "--mounted-estimate"
+                        | "--geometry-only"
+                        | "--ipg"
+                        | "--target-blocks"
+                        | "--memory-gib"
+                        | "--stats"
+                )
+            })
+        {
+            return Err(
+                "--work-dir requires a source and accepts only archive report options".into(),
+            );
+        }
+        if opts.mounted && (opts.device.is_none() || opts.geometry_only || opts.memory.is_some()) {
+            return Err("--mounted-estimate requires --device and excludes --geometry-only and --memory-gib".into());
+        }
+        if opts.ipgs.is_empty() {
+            opts.ipgs = vec![512, 896];
+        }
+        for &p in &opts.ipgs {
+            geometry::check_ipg(p)?;
+        }
+        opts.target.get_or_insert(150_397_018_868);
+        opts.stats = true;
+        return Ok(Some(opts));
+    }
+    if opts.geometry_only {
+        return Err("--geometry-only requires --work-dir".into());
     }
     if opts.mounted {
         if opts.device.is_none()
@@ -966,7 +1046,15 @@ pub fn analyzer_main() -> ExitCode {
     } else {
         match parse(env::args_os().skip(1)) {
             Ok(None) => reportln!("{USAGE}"),
-            Ok(Some(opts)) => run(opts),
+            Ok(Some(mut opts)) => {
+                if let Some(path) = opts.index_cost.take() {
+                    archive::index_cost(&path, opts.memory)
+                } else if let Some(dir) = opts.work_dir.take() {
+                    archive::report(&dir, opts)
+                } else {
+                    run(opts)
+                }
+            }
             Err(e) => {
                 let _ = writeln!(io::stderr().lock(), "{e}\n{USAGE}");
                 return ExitCode::from(2);
