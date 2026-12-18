@@ -190,8 +190,8 @@ impl Source<'_> {
         fs: &mut Fs,
         h: &Header,
         ipg: u32,
-        layout: &mut Layout,
-    ) -> Result<()> {
+        layout: Layout,
+    ) -> Result<Packing> {
         let width = u64::from(ipg / 16);
         let old_width = u64::from(h.ipg / 16);
         let need = u64::from(h.groups);
@@ -214,7 +214,7 @@ impl Source<'_> {
         ) {
             known += size(&gap?) / width;
             if known >= need && usable >= required {
-                return Ok(());
+                return Ok(Packing::Ready(layout));
             }
         }
 
@@ -229,24 +229,23 @@ impl Source<'_> {
         // increase the slot count by at most one, even as a bridge.
         let upper = sweep.slots + self.scan.skipped;
         if usable >= required && upper >= need {
-            return Ok(());
+            return Ok(Packing::Ready(layout));
         }
         if sweep.left == 0 {
             sweep.pool.retain(|r| !r.is_empty());
             if let Ok(candidate) = Layout::build(&sweep.pool, layout.lengths) {
                 candidate.verify(&sweep.pool)?;
-                *layout = candidate;
-                return Ok(());
+                return Ok(Packing::Ready(candidate));
             }
         }
         if usable < required {
-            return Err(format!(
+            return Ok(Packing::Short(format!(
                 "bootstrap insufficient table space: candidate_usable_blocks={usable} required_blocks={required} candidate_reserved_blocks={total}"
-            ));
+            )));
         }
-        Err(format!(
+        Ok(Packing::Short(format!(
             "bootstrap table fragmentation: table_blocks={width} candidate_max_slots={upper} required_tables={need}"
-        ))
+        )))
     }
 }
 

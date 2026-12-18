@@ -5,12 +5,15 @@ mod disk_walk;
 mod locality;
 pub mod projection;
 mod radix;
+#[cfg(any(test, e4gr_v6))]
+mod replay;
 mod slots;
 mod walk;
 
 use super::{Checked, Entry, Header, Kind, Reference, Result, Span};
 use crate::geometry::Candidate;
 use crate::journal::Fit;
+pub(crate) use disk::BODY_RECORD;
 pub(crate) use disk_walk::WALK_RECORD;
 pub(crate) use locality::Metrics;
 use locality::Sample;
@@ -224,6 +227,19 @@ impl<'a> Planner<'a> {
         if let Some(disk) = &self.disk {
             return disk.report(self, c, layout, key);
         }
+        #[cfg(any(test, e4gr_v6))]
+        {
+            let policy = if self.full { "full" } else { "hybrid" };
+            let selected = format!("{key} policy={policy}");
+            if let Some(wanted) = crate::sample::feed::selected(&selected) {
+                if !wanted {
+                    return Ok([None, None]);
+                }
+                if let Some(replay) = crate::sample::feed::take_replay() {
+                    return self.replay(c, layout, &selected, replay);
+                }
+            }
+        }
         let mut dest = self.numbers.clone();
         let mut free = if c.above != 0 || self.full {
             Free::new(layout, &self.numbers)
@@ -406,6 +422,16 @@ impl Planner<'_> {
         }
         if baseline.is_some_and(|s| all.score > s) {
             return Err("full score worse than hybrid".into());
+        }
+        #[cfg(any(test, e4gr_v6))]
+        if crate::sample::feed::selected(key) == Some(true) {
+            let rows = self
+                .numbers
+                .iter()
+                .copied()
+                .zip(dest.iter().copied())
+                .map(Ok);
+            crate::sample::feed::checked(self.assignment(layout, rows, key, baseline, all.score)?)?;
         }
         let mut dir_blocks = 0u64;
         let mut extent_nodes = 0u64;

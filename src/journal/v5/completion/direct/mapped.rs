@@ -8,7 +8,10 @@ use std::ops::Range;
 const HELD: &str = "cleanup held: unreadable image, pointers retained";
 // Only disposable stream pages share a barrier. No progress is published
 // within step one, so any incomplete batch can be erased again on restart.
-const ERASE_BATCH: usize = 256;
+// Keep the first readback early (1 MiB). Once it succeeds, allow up to
+// 16 MiB between barriers without buffering the pages or their addresses.
+const FIRST_ERASE_BATCH: usize = 256;
+const ERASE_BATCH: usize = 4096;
 
 fn readable(
     file: &FileBlocks,
@@ -49,11 +52,12 @@ pub(super) fn erase_streams<T: BlockIo>(
     confirm(io, h)?;
     meter::blocks("erase_streams", 0, ranges.iter().map(Range::len).sum())?;
     let mut addresses = ranges.iter().cloned().flatten().peekable();
+    let mut limit = FIRST_ERASE_BATCH;
     while addresses.peek().is_some() {
         // Clone the iterator, not the map. Always replay the exact physical
         // addresses, including when a batch crosses a gap or a stream end.
-        let checked = addresses.clone().take(ERASE_BATCH);
-        for addr in addresses.by_ref().take(ERASE_BATCH) {
+        let checked = addresses.clone().take(limit);
+        for addr in addresses.by_ref().take(limit) {
             io.write_block(addr as u64, &ZERO)?;
         }
         io.sync()?;
@@ -63,6 +67,7 @@ pub(super) fn erase_streams<T: BlockIo>(
             count += 1;
         }
         meter::advance(count)?;
+        limit = ERASE_BATCH;
     }
     // Detect damage to an earlier batch before releasing the last map.
     meter::phase("verify_erasure")?;

@@ -24,7 +24,7 @@ def cleanup_schedule(before, fixture, slots, areas, *, phase=4):
         streams.extend(range(addr, addr+size))
     assert set(streams+fixed+[a,b,c,d]) == areas
     assert len(streams)+len(fixed)+4 == len(areas)
-    erase = [set(streams[i:i+256]) for i in range(0, len(streams), 256)]
+    erase = [set(group) for group in fixture['erase_batches'](streams)]
     assert len(erase) >= 2
     tail = [{n} for n in fixed+[a,b,c,d]]
     return header, (a,b,c,d), streams, fixed, erase, tail

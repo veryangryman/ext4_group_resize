@@ -8,6 +8,8 @@ use crate::inventory::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) const EDIT_RECORD: usize = Edit::SIZE;
+
 pub(in crate::inventory::mapping) struct Memory<'a> {
     pub refs: &'a [Reference],
     pub assignments: &'a BTreeMap<u32, u32>,

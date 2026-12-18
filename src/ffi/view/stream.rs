@@ -82,6 +82,17 @@ pub(crate) fn root(
     seed: [u8; 16],
     read: impl Fn(u64, &mut Block) -> Result<Option<BlockDigest>>,
 ) -> Result<[u8; 32]> {
+    census(header, limit, observe, verify, seed, read).map(|c| c.root)
+}
+
+pub(crate) fn census(
+    header: &Header,
+    limit: usize,
+    observe: crate::inventory::bounded::Observe<'_>,
+    verify: crate::inventory::manifest::Verify,
+    seed: [u8; 16],
+    read: impl Fn(u64, &mut Block) -> Result<Option<BlockDigest>>,
+) -> Result<crate::inventory::bounded::Census> {
     with_channel(header, &read, |open| {
         let mut current = open()?;
         let mut scan = open()?;

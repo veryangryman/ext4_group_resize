@@ -120,7 +120,7 @@ impl Writes {
         data: &Block,
     ) -> Result<()> {
         #[cfg(any(test, feature = "converter"))]
-        if self.enabled && (cfg!(test) || self.sample.streaming.is_some()) {
+        if self.enabled && (self.sample.capture_rows() || self.sample.streaming.is_some()) {
             self.sample.record(block, undo, data)?;
         }
         if self.collision.is_none()
@@ -350,7 +350,7 @@ impl Source<'_> {
                 }))?;
                 writes.sample.capture(key, std::iter::empty());
             }
-        } else if cfg!(test) {
+        } else if writes.sample.capture_rows() {
             let checked = ranges.iter().collect::<Result<Vec<_>>>()?;
             writes.sample.capture(
                 key,

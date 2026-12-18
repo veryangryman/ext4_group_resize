@@ -38,6 +38,8 @@ def compare(image, ipg, policy, memory, excluded=()):
     assert [header,bound,*rows] == bootstrap(image, budget, *target, *options, '--scratch-blocks=auto')
     info, upper = fields(header), fields(bound)
     assert info['target']=='unchecked' and upper['ipg']==str(ipg) and upper['policy']==policy
+    assert int(upper['refs_bound']) == int(upper['expected_refs']) <= 341*int(upper['directory_blocks'])
+    assert int(upper['walk_rows_bound']) == 3*int(upper['expected_refs'])
     copy, scratch = (int(upper[k]) for k in ('copy_blocks', 'scratch_blocks'))
     n, u, m = (int(upper[k]) for k in ('write_blocks', 'undo_blocks', 'pairs'))
     assert copy == 1 + (n+45)//46 + (m+511)//512 + n + u
@@ -86,6 +88,33 @@ def compare(image, ipg, policy, memory, excluded=()):
         assert int(actual[k])<=int(upper[name]),(image,k,actual,upper)
     print(f"bootstrap auto: {image} {ipg}/{policy} D={max(copies)}/{copy} "
           f"S={actual['scratch_bound_blocks']}/{scratch} tables={tables} ranges={writes}")
+    return upper, actual
+
+
+def sparse_directories():
+    # Many short directories. Exercise all three layouts with and without
+    # merges and compare to a real external plan excluding exactly this J.
+    with TemporaryDirectory(dir='/tmp') as tmp:
+        tree, image = Path(tmp)/'tree', Path(tmp)/'dirs.img'
+        tree.mkdir()
+        for i in range(1600):
+            folder = tree/str(i)
+            folder.mkdir()
+            for j in range(15):
+                (folder/str(j)).write_bytes(b'x')
+        with image.open('xb') as f:
+            f.truncate(2 << 30)
+        sp.run(['mkfs.ext4', '-q', '-b', '4096', '-I', '256', '-g', '2048', '-G', '16',
+                '-N', '131072', '-J', 'size=4', '-O', 'meta_bg,^resize_inode,^orphan_file,^metadata_csum_seed',
+                '-E', 'lazy_itable_init=1,lazy_journal_init=1,nodiscard', '-d', tree, image], check=True)
+        image.chmod(0o444)
+        for policy in ('hybrid', 'full'):
+            for memory in (1, 64):
+                upper, actual = compare(image, 128, policy, memory)
+                assert int(upper['expected_refs']) == 5 + 1600*(3+15)
+                assert int(upper['sort_pages']) < int(upper['copy_blocks'])
+                assert (int(actual['saved_pages']) > 0) == (memory == 1)
+                assert (int(upper['saved_pages']) > 0) == (memory == 1)
 
 
 def digest(image):
@@ -109,3 +138,4 @@ for args in [[], ['--ipg=64,80'], ['--ipg=64','--index-dir=/tmp'],
     bootstrap(tree,*args,fail='bootstrap requires',rc=2)
 assert digest(tree)==before
 compare('wide.img',32,'hybrid',1)
+sparse_directories()

@@ -13,6 +13,7 @@ python3 -I tests/populated-cut.py build
 base=$PWD
 cd /tmp
 tree() { python3 -I "$base/tests/populated.py" "$@"; }
+tree --selftest
 converter() { /tmp/target/release/ext4-group-convert "$@" --image live.img --progress=off; }
 verify() {
     e2fsck -fn live.img
@@ -50,10 +51,10 @@ op=$(sed -nE 's/^operation op=([a-f0-9]{32}) .*/\1/p' prepare)
 grep -F 'paused PREPARED' prepare
 python3 -I "$base/tests/populated-cut.py" cut --image live.img --isolated --op "$op" >cut
 converter status >status
-read -r first batches < <(sed -nE 's/^cut_after=4 width=8 progress=([0-9]+) batches=([0-9]+)$/\1 \2/p' cut)
+read -r width first batches < <(sed -nE 's/^cut_after=[0-9]+ width=([0-9]+) progress=([0-9]+) batches=([0-9]+)$/\1 \2 \3/p' cut)
 grep -q "status op=$op .* phase=3 progress=$first .* copies=2 .* batches=$batches " status
 converter resume --isolated --op "$op" >resume
-grep -E "state_check phase=3 progress=$first .* current=8 remaining=[1-9][0-9]* consistent=true" resume
+grep -E "state_check phase=3 progress=$first .* confirmed=$((64*first)) current=$width remaining=[1-9][0-9]* consistent=true" resume
 grep -F "replayed direction=forward start=$first end=$batches " resume
 grep -F 'paused VERIFIED' resume
 verify 64

@@ -180,7 +180,7 @@ class Disk(Server):
                 pos = offset+i*B
                 assert pos not in self.zeros
                 self.zeros[pos] = n
-            assert len(self.zeros) <= 256
+            assert len(self.zeros) <= 4096
             return 0, b''
         assert not self.zeros
         assert size == B and offset % B == 0 and self.pending is None, (offset,size,self.trace)

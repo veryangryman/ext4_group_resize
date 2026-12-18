@@ -79,23 +79,68 @@ static void scattered(ext2_filsys fs)
     }
 }
 
+/* Exercise both inclusive target limits, the signed boundary and the last
+   inode in the last (partial meta_bg) set. One name is outside the moved dir. */
+static void high_inodes(ext2_filsys fs)
+{
+    const ext2_ino_t last = fs->super->s_inodes_count;
+    const ext2_ino_t dir = last - 1;
+    const ext2_ino_t small = fs->group_desc_count * 512;
+    const ext2_ino_t large = fs->group_desc_count * 896;
+    const ext2_ino_t numbers[] = {
+        small, small + 1, large, large + 1, 0x7fffffff, 0x80000000,
+        last - 2047, last
+    };
+    blk64_t next = 1;
+
+    CHECK(ext2fs_mkdir(fs, EXT2_ROOT_INO, dir, "edge"));
+    for (unsigned i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
+        char name[16], data[4096] = {0};
+        ext2_ino_t ino = numbers[i];
+        blk64_t block = regular(fs, ino, ino == last ? 2 : 1, &next);
+        snprintf(name, sizeof(name), "n%u", ino);
+        snprintf(data, sizeof(data), "original inode %u\n", ino);
+        CHECK(io_channel_write_blk64(fs->io, block, 1, data));
+        CHECK(ext2fs_link(fs, dir, name, ino, EXT2_FT_REG_FILE));
+    }
+    CHECK(ext2fs_link(fs, EXT2_ROOT_INO, "alias", last, EXT2_FT_REG_FILE));
+}
+
 int main(int argc, char **argv)
 {
-    int linked = argc == 3 && !strcmp(argv[2], "linked");
+    int mixed = argc == 3 && !strcmp(argv[2], "mixed");
+    int linked = mixed || (argc == 3 && !strcmp(argv[2], "linked"));
     if (argc != 2 && !linked)
         return 2;
     unsigned branches = atoi(argv[1]);
     int scatter = !strcmp(argv[1], "scattered");
-    if (scatter ? linked : (!branches || branches > MAX_BRANCHES || branches % 2))
+    int high = argc == 2 && !strcmp(argv[1], "high");
+    if (!high && (scatter ? linked : (!branches || branches > MAX_BRANCHES || branches % 2)))
         return 2;
     ext2_filsys fs;
     CHECK(ext2fs_open("/tmp/live.img", EXT2_FLAG_RW | EXT2_FLAG_64BITS,
                       0, 0, unix_io_manager, &fs));
-    if (fs->blocksize != 4096 || fs->group_desc_count != (scatter ? 512 : branches * 32 + 16) ||
+    unsigned groups = high ? 2097151 : (scatter ? 512 : branches * 32 + 16);
+    if (fs->blocksize != 4096 || fs->group_desc_count != groups ||
         fs->super->s_inodes_per_group != 2048 ||
         fs->super->s_inodes_count - fs->super->s_free_inodes_count != 11)
         return 1;
+    if (mixed && (branches != 2 || fs->super->s_first_meta_bg != 1 ||
+                  ext2fs_blocks_count(fs->super) != 122240))
+        return 1;
+    if (high) {
+        if (fs->super->s_first_meta_bg != 15368 ||
+            ext2fs_blocks_count(fs->super) != 68719443968ULL ||
+            fs->super->s_inodes_count != 4294965248U)
+            return 1;
+        fs->default_bitmap_type = EXT2FS_BMAP64_RBTREE;
+    }
     CHECK(ext2fs_read_bitmaps(fs));
+    if (high) {
+        high_inodes(fs);
+        CHECK(ext2fs_close(fs));
+        return 0;
+    }
     if (scatter) {
         scattered(fs);
         CHECK(ext2fs_close(fs));
@@ -106,7 +151,7 @@ int main(int argc, char **argv)
     blk64_t next = 1;
     for (unsigned i = 0; i < branches; i++) {
         if (i == branches / 2)
-            ino = fs->group_desc_count * 512 + 1;
+            ino = mixed ? 63489 : fs->group_desc_count * 512 + 1;
         char name[16];
         ext2_ino_t branch = ino++;
         snprintf(name, sizeof(name), "b%03u", i);
@@ -117,10 +162,24 @@ int main(int argc, char **argv)
             snprintf(name, sizeof(name), "d%03u", j);
             CHECK(ext2fs_mkdir(fs, branch, leaf, name));
             for (unsigned k = 0; k < 127; k++) {
+                if (mixed) {
+                    /* Scatter payload across the disk. Leave the two control
+                       pairs and room for the spare pool and both maps. */
+                    if (next >= 24448 && next < 24450) next = 24450;
+                    if (next >= 97792 && next < 97794) next = 97794;
+                    if (next >= 110000 && next < 110256) next = 110256;
+                    if (next >= 112000 && next < 112064) next = 112064;
+                    if (next >= 113000 && next < 113064) next = 113064;
+                    if (next >= 122240) next = 1;
+                }
                 blk64_t block = regular(fs, ino, linked && !k ? 2 : 1, &next);
-                if (linked && k % 16 == 0) {
+                if (mixed) next += 3;
+                /* The mixed layout releases an old descriptor block whose
+                   previous contents can otherwise leak into a zero file. */
+                if (mixed || (linked && k % 16 == 0)) {
                     char data[4096] = {0};
-                    snprintf(data, sizeof(data), "b%03u/d%03u/f%03u", i, j, k);
+                    if (k % 16 == 0)
+                        snprintf(data, sizeof(data), "b%03u/d%03u/f%03u", i, j, k);
                     CHECK(io_channel_write_blk64(fs->io, block, 1, data));
                 }
                 snprintf(name, sizeof(name), "f%03u", k);

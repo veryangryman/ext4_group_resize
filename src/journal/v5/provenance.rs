@@ -28,7 +28,7 @@ static BUILD: LazyLock<Result<Hash>> = LazyLock::new(|| {
     }
 });
 
-pub(super) fn writer() -> Result<(&'static str, Hash)> {
+pub(in crate::journal) fn writer() -> Result<(&'static str, Hash)> {
     Ok((version(VERSION.as_bytes())?, BUILD.clone()?))
 }
 

@@ -649,6 +649,44 @@ mod tests {
     }
 
     #[test]
+    fn stream_erasure_checks_first_mib_then_full_batches_and_tail() {
+        // Cross noncontiguous ranges in both the initial and larger batches.
+        let ranges = [10000..10255, 4000..8000, 20000..24194];
+        let addresses: Vec<_> = ranges.iter().cloned().flatten().collect();
+        assert_eq!(addresses.len(), 8449);
+        let (mut io, mut next) = fixture(0);
+        io.batch_limit = 4096;
+        let h = Header {
+            seq: next.seq - 1,
+            cleanup: 1,
+            ..next.clone()
+        };
+        for &addr in &addresses {
+            io.pages.insert(addr, [0x42; BS]);
+        }
+        let reads = std::cell::Cell::new(0);
+        mapped::erase_streams(&mut io, &h, &ranges, &mut next, |disk, addr, zero| {
+            let i = reads.get();
+            assert_eq!(addr, addresses[i % addresses.len()]);
+            let end = match i {
+                0..256 => 256,
+                256..4352 => 4352,
+                4352..8448 => 8448,
+                _ => 8449, // Last page, then the full second pass.
+            };
+            assert_eq!(disk.synced, end);
+            assert_eq!(disk.writes.len(), end);
+            reads.set(i + 1);
+            expect(disk, addr, zero)
+        })
+        .unwrap();
+        assert_eq!(reads.get(), 2 * addresses.len());
+        assert_eq!(io.writes[..addresses.len()], addresses);
+        assert_eq!(io.writes[addresses.len()..], next.positions());
+        assert!(h.fixed_body().all(|n| io.pages[&n] == [0x71; BS]));
+    }
+
+    #[test]
     fn stream_erasure_checks_each_batch_then_all_ranges_before_publication() {
         // The first batch crosses a gap, the second has just one page.
         let ranges = [500..755, 900..902];

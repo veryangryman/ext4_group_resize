@@ -53,7 +53,7 @@ def check_status(run, spare, capacity, seq, originals, copies=2, phase=2, cleanu
     run('status', check=markers)
 
 
-def exercise(disk, start, source, used, fixture, invoke, with_backend, plan, verify, contents, scenario):
+def exercise(disk, start, source, used, fixture, invoke, with_backend, plan, verify, contents, scenario, target_ipg):
     block, seal, replace, damage = (fixture[k] for k in ('block', 'seal', 'replace', 'damage'))
 
     def fs(raw):
@@ -61,7 +61,7 @@ def exercise(disk, start, source, used, fixture, invoke, with_backend, plan, ver
 
     op, areas = invoke('prepare', phase=2, replay=True, completed_checks=1, check=b'paused PREPARED')
     ready = fs(disk.read_bytes())
-    slots, groups, redo, undo = faults['decode_plan'](source, ready, used, areas, fixture, plan, 64)
+    slots, groups, redo, undo = faults['decode_plan'](source, ready, used, areas, fixture, plan, target_ipg)
     assert set(redo) == undo
     header, d0, d1, _ = plan(ready)
     m0, m1 = unpack_from('<QQ', header, 112)
@@ -154,7 +154,7 @@ def exercise(disk, start, source, used, fixture, invoke, with_backend, plan, ver
                   expected=areas if forward else areas | undo, completed_checks=2,
                   check=b'cleaned phase=6' if forward else b'cleaned phase=7')
         image = Path('clean.img')
-        verify(image, 64 if forward else 512, contents)
+        verify(image, target_ipg if forward else 512, contents)
         assert fs(raw)[1128:1144] == source[1128:1144]
         return raw
 

@@ -134,6 +134,7 @@ def plan(gib):
         assert h[2552:2560] == b'E4GRPAR5' and not any(h[356:360])
         a, b, m0, m1, length, rows, _, index = struct.unpack_from('<8Q', h, 96)
         spare, capacity = struct.unpack_from('<QI', h, 344)
+        assert struct.unpack_from('<I', h, 2580) == (64,)
         n, u, pairs = struct.unpack_from('<3Q', h, 2584)
         assert index == 1 + (n+45)//46 + (pairs+511)//512
         mapping = read(m0, length)
@@ -146,10 +147,11 @@ def plan(gib):
                 assert len(raw) == B*offset
                 raw.extend(read(start, min(size, index-offset)))
         assert sha256(raw).digest() == h[208:240]
-        batches = (n-1+7)//8 + 1
+        batches = (n-1+63)//64 + 1
         plans = {cmd: [[] for _ in range(batches)] for cmd in ('apply', 'rollback')}
         for i in range(n):
             addr, batch, protected = struct.unpack_from('<QQI', raw, B*(1+i//46)+88*(i%46))
+            assert batch == (i//64 if i < n-1 else batches-1)
             plans['apply'][batch].append(addr)
             if protected:
                 plans['rollback'][batch].append(addr)
@@ -188,7 +190,14 @@ def validate(cmd, geometry, counts):
     assert counts['map'] and counts['slots'] and counts['index'] >= index
     assert counts['repeat'] >= counts['journal'] - reserved
     assert counts['w_target'] == {'apply': n, 'rollback': u}.get(cmd, 0), (cmd, counts)
-    batches = (n-1+7)//8 + 1
+    batches = (n-1+63)//64 + 1
+    if cmd == 'prepare' and counts['w_slots'] == 8:
+        # No saved merges. S and both D copies end at independent
+        # barriers, including the last partial batch. Two checkpoint
+        # pages, the maps, the slots and three other flushes stay separate.
+        plan_batches = (n+u+index+255)//256
+        fixed = counts['w_slots'] + counts['w_map'] + 2 + 3
+        assert counts['fdatasync'] == 3*plan_batches+fixed, (geometry, counts)
     if cmd == 'apply':
         assert counts['w_slots'] == 2*(batches+2)
         assert counts['writes'] == n + counts['w_slots']
@@ -200,11 +209,13 @@ def validate(cmd, geometry, counts):
         assert counts['w_slots'] == 8 + (2*(batches+1) if cmd == 'rollback' else 0)
         streams = sum(counts['w_' + name] for name in ('index', 'data', 'scratch'))
         assert streams + counts['w_map'] + counts['w_spare'] + 4 == reserved
-        # Step one shares a barrier per 256 pages. Undo shares a barrier
-        # per nonempty batch. Headers, maps and spares sync individually.
+        # Check the first MiB early, then at most 16 MiB per barrier.
+        # Headers, maps and spares still sync individually.
+        assert streams > 0
+        erase = 1 + (max(0, streams-256)+4095)//4096
         checks = 3 if cmd == 'commit' else 4
         fixed = counts['writes'] - streams - counts['w_target']
-        assert counts['fdatasync'] == fixed + (streams+255)//256 + checks + counts['data_barriers']
+        assert counts['fdatasync'] == fixed + erase + checks + counts['data_barriers']
 
 
 def compare_windows(gib):

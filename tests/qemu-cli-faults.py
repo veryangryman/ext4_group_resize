@@ -26,7 +26,7 @@ class ReplayDisk(nbd['Disk']):
         return super().process(file, cmd, offset, size, data)
 
 
-def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, contents):
+def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, contents, target_ipg):
     block, seal = fixture['block'], fixture['seal']
 
     def fs(raw):
@@ -40,7 +40,7 @@ def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, c
 
     op, areas = invoke('prepare', phase=2, replay=True, completed_checks=1, check=b'paused PREPARED')
     ready = disk.read_bytes()
-    slots, groups, redo, undo = decode_plan(source, fs(ready), used, areas, fixture, plan, 64)
+    slots, groups, redo, undo = decode_plan(source, fs(ready), used, areas, fixture, plan, target_ipg)
     assert set(redo) == undo
     headers = {s+i for s in slots for i in (0, 1)}
 
@@ -50,9 +50,9 @@ def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, c
 
     verified = run('apply', phase=4, targets=redo, writes=undo, completed_checks=1,
                    check=b'paused VERIFIED')
-    check(verified, 64)
+    check(verified, target_ipg)
     committed = run('commit', targets=redo, writes=set(), check=b'cleaned phase=6')
-    check(committed, 64)
+    check(committed, target_ipg)
     disk.write_bytes(verified)
     rolled = run('rollback', targets={}, writes=undo, completed_checks=3, check=b'cleaned phase=7')
     check(rolled, 512)
@@ -121,7 +121,7 @@ def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, c
         if forward:
             recovered = run('resume', phase=4, targets=redo, writes=remaining,
                             completed_checks=1, check=b'paused VERIFIED')
-            check(recovered, 64)
+            check(recovered, target_ipg)
             assert run('commit', targets=redo, writes=set(), check=b'cleaned phase=6') == committed
         else:
             assert run('rollback', targets={}, writes=remaining, check=b'cleaned phase=7') == rolled

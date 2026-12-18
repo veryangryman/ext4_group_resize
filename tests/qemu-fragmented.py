@@ -50,8 +50,9 @@ def exercise(disk, start, original, fixture, invoke, plan, use_source):
         info, reserved, ranges = space['reservation'](log, free)
         assert info['map_blocks'] == '2' and int(info['map_entries']) > 128
         assert space['capacity'](free-reserved, 16) == 3
-        if count == 386:
-            assert len(reserved) == 338 and len(free-reserved) == 48
+        if count == 344:
+            assert 'initial_copy_blocks=109' in log and info['copy_blocks'] == '95'
+            assert len(reserved) == 296 and len(free-reserved) == 48
         # One exclusion must turn this exact valid input into a refusal.
         # The following prepare runs on the unchanged partition.
         addr, failure = exclude
@@ -154,10 +155,10 @@ def exercise(disk, start, original, fixture, invoke, plan, use_source):
     trial(804, 'bootstrap table fragmentation')
     make(376, long=True)
     trial(804, exclude=(2400, 'bootstrap table fragmentation'))
-    make(166, long=True)
-    before = trial(385, 'bootstrap insufficient table space')
+    make(145, long=True)
+    before = trial(343, 'bootstrap insufficient table space')
     layout = space['run']('debugfs', '-R', 'extents /ballast', image)
     space['debug'](space['punch'](2700, 1, layout))
     space['run']('e2fsck', '-fn', image)
     assert space['free_map']() == before | {2700} and 2700 not in before
-    trial(386, exclude=(2700, 'bootstrap insufficient table space'))
+    trial(344, exclude=(2700, 'bootstrap insufficient table space'))

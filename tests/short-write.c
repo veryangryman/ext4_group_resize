@@ -88,10 +88,11 @@ static ssize_t probe(int fd, void *data, size_t len, off64_t off)
 {
     const char *block = getenv("E4GR_AUDIT_READ_EIO");
     const char *after = getenv("E4GR_AUDIT_READ_AFTER");
+    const int tables = getenv("E4GR_AUDIT_TABLES") != NULL;
     struct stat live, opened;
     if (block && (!after || call >= strtoul(after, NULL, 10)) &&
-        len == 4096 && off == 4096 * strtoll(block, NULL, 10) &&
-        !stat("live.img", &live) && S_ISREG(live.st_mode) && !fstat(fd, &opened) &&
+        len == (tables ? 3 : 1) * 4096 && off == 4096 * strtoll(block, NULL, 10) &&
+        !stat(tables ? "tight.img" : "live.img", &live) && S_ISREG(live.st_mode) && !fstat(fd, &opened) &&
         live.st_dev == opened.st_dev && live.st_ino == opened.st_ino) {
         dprintf(2, "audit_read_eio %lld\n", (long long)off);
         errno = EIO;

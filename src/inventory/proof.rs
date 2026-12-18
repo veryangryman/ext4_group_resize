@@ -35,15 +35,36 @@ pub(crate) struct Proof<'a> {
     orphan: u32,
 }
 
+#[cfg(any(test, e4gr_v6))]
+impl Checked {
+    pub(crate) fn visible_inodes(&self) -> Result<impl Iterator<Item = u32> + '_> {
+        self.map.links.numbers()
+    }
+}
+
 impl<'a> Proof<'a> {
     pub fn read(
         view: View<'a>,
         verify: manifest::Verify,
         seed: [u8; 16],
-        mut protected: impl Iterator<Item = usize>,
+        protected: impl Iterator<Item = usize>,
     ) -> Result<([u8; 32], Self)> {
+        let (root, proof, ()) = Self::read_inspected(view, verify, seed, protected, |_, _| Ok(()))?;
+        Ok((root, proof))
+    }
+
+    // Let a verifier extract allocation evidence from the same inventory
+    // as the manifest, before it is released.
+    pub(crate) fn read_inspected<T>(
+        view: View<'a>,
+        verify: manifest::Verify,
+        seed: [u8; 16],
+        mut protected: impl Iterator<Item = usize>,
+        inspect: impl FnOnce(&Header, &Checked) -> Result<T>,
+    ) -> Result<([u8; 32], Self, T)> {
         let limit = index_limit()?;
         let (h, mut checked) = view.scan(limit)?;
+        let evidence = inspect(&h, &checked)?;
         let spans = &checked.map.spans;
         if protected.any(|addr| {
             let n = addr as u64;
@@ -85,6 +106,7 @@ impl<'a> Proof<'a> {
                 orphan: h.orphan,
                 tables,
             },
+            evidence,
         ))
     }
 

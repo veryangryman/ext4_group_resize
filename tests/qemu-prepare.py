@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Observe every write by the standalone guest CLI, even identical rewrites."""
 from itertools import zip_longest
+from functools import partial
 from pathlib import Path
 import runpy
 from struct import unpack_from
@@ -44,6 +45,16 @@ def exercise(kernel, fixture, boot, virtio_hash, verify, scenario):
     else:
         image, contents = fixture['content_fixture'](Path('/tmp'))
         target_ipg = 64
+    if scenario in ('apply', 'cli-faults', 'cli-apply-progress', 'cli-rollback-progress',
+                    'cli-rollback', 'cli-relocate', 'cli-commit-streams', 'cli-rollback-streams'):
+        # Exercise several replay batches and a cleanup batch larger than
+        # the first MiB. Fill the new inode capacity to change later pages.
+        target_ipg = 384
+        extra = 8*target_ipg - 512
+        commands = ''.join(f'write /dev/null /new{i}\n' for i in range(extra))
+        run('debugfs', '-w', '-f', '-', image, input=commands, text=True)
+        run('e2fsck', '-fn', image)
+        verify = partial(verify, extra=extra)
     if scenario.startswith('cli-empty-'):
         target_ipg = 512
         runpy.run_path(Path(__file__).with_name('qemu-cli-cancel.py'))['fixed_point'](image, fixture)
@@ -243,18 +254,20 @@ def exercise(kernel, fixture, boot, virtio_hash, verify, scenario):
                 scenario.removeprefix('cli-relocate-multi').lstrip('-'))
         if scenario.startswith('cli-relocate'):
             return runpy.run_path(Path(__file__).with_name('qemu-cli-relocate.py'))['exercise'](
-                disk, start, source, used, fixture, invoke, with_backend, plan, verify, contents, scenario)
+                disk, start, source, used, fixture, invoke, with_backend, plan, verify, contents,
+                scenario, target_ipg)
         args = disk, start, source, used, fixture, invoke, inject, plan, verify, contents
         if scenario.startswith(('cli-cancel', 'cli-empty-')):
             return runpy.run_path(Path(__file__).with_name('qemu-cli-cancel.py'))['exercise'](
                 disk, start, source, fixture, invoke, inject, slots, scenario)
         if scenario == 'cli-faults':
-            return runpy.run_path(Path(__file__).with_name('qemu-cli-faults.py'))['exercise'](*args)
+            return runpy.run_path(Path(__file__).with_name('qemu-cli-faults.py'))['exercise'](
+                *args, target_ipg)
         if scenario.endswith(('-streams', '-fixed', '-maps')):
             return runpy.run_path(Path(__file__).with_name('qemu-cli-cleanup.py'))['exercise'](
-                *args, scenario=scenario)
+                *args, scenario=scenario, target_ipg=target_ipg)
         return runpy.run_path(Path(__file__).with_name('qemu-cli-headers.py'))['exercise'](
-            *args, scenario=scenario)
+            *args, scenario=scenario, target_ipg=target_ipg)
 
     if scenario in ('verify', 'verify-errors'):
         tests = runpy.run_path(Path(__file__).with_name('qemu-verify.py'))
@@ -297,7 +310,7 @@ def exercise(kernel, fixture, boot, virtio_hash, verify, scenario):
     if scenario in ('apply', 'commit'):
         return runpy.run_path(Path(__file__).with_name('qemu-apply.py'))['exercise'](
             disk, start, source, original, used, fixture, invoke, plan, verify, contents,
-            commit=scenario == 'commit')
+            commit=scenario == 'commit', target_ipg=target_ipg)
 
     if scenario == 'resume':
         op, areas = invoke('prepare', phase=1, cut=4)
@@ -306,22 +319,27 @@ def exercise(kernel, fixture, boot, virtio_hash, verify, scenario):
         reference = disk.read_bytes()[start:end-B]
         _, d0, d1, scratch = plan(reference)
         size = len(d0)
+        batches = (size+255)//256
+        def plan_barriers(stream):
+            return [set(stream[i:i+256]) for i in range(0, size, 256)]
         disk.write_bytes(planning)
         invoke('resume', op, cid='0'*32, refusal=b'stale command ID')
         invoke('resume', op, isolation='broken', refusal=b'guest isolation not confirmed')
-        invoke('resume', op, areas, phase=1, cut=size+3,
+        invoke('resume', op, areas, phase=1, cut=batches+3,
                check=b'checkpoint_check progress=0 state=initial')
         saved = disk.read_bytes()
         assert unpack_from('<IIQQ', saved, start+slots[0]*B+16) == (1, 0, 2, 1)
         disk.write_bytes(fixture['damage'](saved, start//B+scratch[2]))
         invoke('resume', op, areas, check=b'cancel reason=scratch_damage', completed_checks=2)
         disk.write_bytes(saved)
-        invoke('resume', op, areas, phase=1, cut=size+3,
+        invoke('resume', op, areas, phase=1, cut=batches+3,
                check=b'planning resumed=1 projected=false',
+               barriers=plan_barriers(d0)+[{scratch[1]}, {slots[0]+1}, {slots[1]+1}],
                expected=d0[:size]+[scratch[1], slots[0]+1, slots[1]+1])
         assert unpack_from('<IIQQ', disk.read_bytes(), start+(slots[0]+1)*B+16) == (1, 0, 3, 2)
         # Leave PREPARED with only one current copy. Resume may repair its peer.
-        invoke('resume', op, areas, cut=size+1, check=b'planning resumed=2 projected=false',
+        invoke('resume', op, areas, cut=batches+1, check=b'planning resumed=2 projected=false',
+               barriers=plan_barriers(d1)+[{slots[0]}],
                expected=d1[:size]+[slots[0]])
         invoke('resume', op, areas, phase=2, check=b'paused PREPARED', expected=[slots[1]])
         invoke('resume', op, unchanged=True, check=b'paused PREPARED')

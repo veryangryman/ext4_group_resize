@@ -14,14 +14,17 @@ def decode_plan(source, data, used, areas, fixture, plan, target_ipg, *, pauses=
     index = b''.join(block(data, n) for n in d0[:pages])
     assert digest(index) == h[208:240] and index[8:24] == h[40:56]
     count, undos, batches = unpack_from('<3Q', index, 24)
-    assert len(d0) == pages+count+undos and 2 < batches <= count
+    assert unpack_from('<I', h, 2580) == (64,)
+    last = int(unpack_from('<I', source, 1064) != (target_ipg,))
+    assert len(d0) == pages+count+undos and batches == (count-last+63)//64+last
     groups = [set() for _ in range(batches)]
     redo, undo = {}, set()
     for i in range(count):
         pos = B*(1+i//46)+88*(i%46)
         addr, batch, old = unpack_from('<2QI', index, pos)
         assert addr < len(source)//B and addr not in areas and addr not in redo
-        assert batch < batches and old == int(addr in used)
+        assert batch == (i//64 if i < count-last else batches-1)
+        assert old == int(addr in used)
         groups[batch].add(addr)
         redo[addr] = block(data, d0[pages+i])
         assert digest(redo[addr]) == index[pos+24:pos+56]
@@ -39,7 +42,8 @@ def decode_plan(source, data, used, areas, fixture, plan, target_ipg, *, pauses=
     return slots, groups, redo, undo
 
 
-def exercise(disk, start, source, original, used, fixture, invoke, plan, verify, contents, *, commit):
+def exercise(disk, start, source, original, used, fixture, invoke, plan, verify, contents, *,
+             commit, target_ipg):
     block = fixture['block']
 
     def filesystem(raw):
@@ -59,7 +63,7 @@ def exercise(disk, start, source, original, used, fixture, invoke, plan, verify,
     op, areas = invoke('prepare', phase=2, replay=True, completed_checks=1, check=b'paused PREPARED')
     ready = disk.read_bytes()
     data = filesystem(ready)
-    slots, groups, redo, undo = decode_plan(source, data, used, areas, fixture, plan, 64)
+    slots, groups, redo, undo = decode_plan(source, data, used, areas, fixture, plan, target_ipg)
     batches = len(groups)
 
     def run(action, **kwargs):
@@ -84,7 +88,7 @@ def exercise(disk, start, source, original, used, fixture, invoke, plan, verify,
     verified = run('apply', targets=redo, writes=set(redo), phase=4, completed_checks=1,
                    slot='vda', check=b'paused VERIFIED')
     checkpoint(verified, 4, 0)
-    check_fs(verified, 64)
+    check_fs(verified, target_ipg)
     if commit:
         return runpy.run_path(Path(__file__).with_name('qemu-commit.py'))['exercise'](
             disk, start, fixture, run, verified, filesystem, check_fs, slots, areas, redo)
@@ -115,7 +119,7 @@ def exercise(disk, start, source, original, used, fixture, invoke, plan, verify,
     resumed = run('resume', targets=redo, writes=set(redo)-groups[0], phase=4,
                   completed_checks=1, check=b'paused VERIFIED')
     checkpoint(resumed, 4, 0)
-    check_fs(resumed, 64)
+    check_fs(resumed, target_ipg)
 
     # Empty undo batches publish progress but need no data barrier.
     # Interrupt after a non-empty undo data barrier, before its progress.

@@ -23,12 +23,12 @@ def exercise(disk, start, source, original, used, fixture, invoke, plan, verify,
     invoke('convert', replay='convert', isolation='continuous', refusal=b'guest isolation not confirmed')
     invoke('prepare', replay='convert', refusal=mismatch)
 
-    # Measure the plan length on the same input. Each copy takes one sync
-    # per page. Two checkpoints and four header pairs follow the two maps.
+    # S, D0 and D1 each flush their own last partial batch.
+    # Two checkpoints and four header pairs follow the two maps.
     separate, areas = invoke('prepare', replay=True, phase=2,
                              completed_checks=1, check=b'paused PREPARED')
     h, pages, _, _ = plan(fs(disk.read_bytes()))
-    prepared_cut = 2*unpack_from('<Q', h, 128)[0] + 3*len(pages) + 2 + 8
+    prepared_cut = 2*unpack_from('<Q', h, 128)[0] + 3*((len(pages)+255)//256) + 2 + 8
     prepared_pair = [{s} for s in unpack_from('<2Q', h, 96)]
     invoke('resume', separate, replay='convert', refusal=mismatch)
     disk.write_bytes(original)

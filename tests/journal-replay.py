@@ -35,6 +35,15 @@ def block(data, n):
     return data[n*B:(n+1)*B]
 
 
+def erase_batches(streams):
+    # Expected physical write order between cleanup FLUSHes. The first
+    # MiB is checked separately, even when a longer batch would fit.
+    if streams:
+        yield streams[:256]
+    for i in range(256, len(streams), 4096):
+        yield streams[i:i+4096]
+
+
 def digest(data):
     return sha256(data).digest()
 
@@ -931,16 +940,17 @@ def fragmented_sort(initial,streams,root,reference,length):
     print(f'journal v5: {len(rows)} ranges, fragmented D0/D1/S and merge restart OK')
 
 
-def live_staging(initial, ready, slot, before, durable, streams, empty):
-    # Only durable checkpoint publications increment the sync counter.
-    # Kill after the first S plan page, while D0 and D1 are still temporary.
+def live_staging(initial, ready, slot, before, durable, streams, length):
+    # The snapshot oracle counts pages. Kill the file writer at its first
+    # S plan barrier, before the checkpoint, with D0 and D1 still temporary.
+    empty = not length
     with TemporaryDirectory(dir='/tmp') as tmp:
         path = Path(tmp)/'live.img'
         path.write_bytes(initial)
         args = [unit,'--exact','journal::v5::simulation::file_experiment','--ignored','--nocapture']
         settings = dict(env,E4GR_TEST_ACCESS=access(slot[40:56].hex()),E4GR_TEST_FILE_ACTION='plan')
         if not empty:
-            expected = experiment(initial,f'plan {before+1}')
+            expected = experiment(initial,f'plan {before+min(length,256)}')
             d0,d1,s = streams
             assert block(expected,s[2])[:8]==b'E4GRPLN1'
             assert all(any(block(expected,x)!=block(initial,x) for x in area) for area in (d0,d1,s[3:]))
@@ -1047,7 +1057,7 @@ def bounded_case(original, ipg, strategy, policy, limit, empty=False):
         assert f'plan_stream blocks={length} directory_pages={pages} pair_pages={pair_pages}' in trace
     q=sum(l.startswith('merge_point=') for l in trace)
     assert q<=qmax and int(stats['peak_pages'])<=t and int(stats['sort_pages'])==t
-    live_staging(initial,ready,slot,before,int(stats['checkpoint_writes']),streams,empty)
+    live_staging(initial,ready,slot,before,int(stats['checkpoint_writes']),streams,length)
     print(f'journal v5: bounded {key} L={length}/{len(d0)} Q={q}/{qmax} T={stats["peak_pages"]}/{t} Zmax={z}')
     if empty:
         cut=experiment(initial,f'plan {before}')
@@ -2739,9 +2749,14 @@ def projected_manifests(mixed, op, roots, mode):
             settings['E4GR_TEST_MANIFEST_BYTES']=str(sizes[0]+sizes[1]-1)
             failed = sp.run(args,cwd=tmp,env=settings,capture_output=True)
             assert failed.returncode and b'journal interval budget' in failed.stderr
-            settings['E4GR_TEST_MANIFEST_BYTES']='1'
+            # Reach the projection after validating addresses. A budget
+            # below one u64 fails earlier, in the structural index pass.
+            settings['E4GR_TEST_MANIFEST_BYTES']=str(sizes[0]-1)
             failed = sp.run(args,cwd=tmp,env=settings,capture_output=True)
             assert failed.returncode and b'projection index budget' in failed.stderr
+            settings['E4GR_TEST_MANIFEST_BYTES']='1'
+            failed = sp.run(args,cwd=tmp,env=settings,capture_output=True)
+            assert failed.returncode and b'target address budget' in failed.stderr
         assert path.read_bytes()==mixed
         print(f'journal v5: projected manifests mode={mode} both roots match Python with 168-byte window',flush=True)
 
@@ -3001,8 +3016,9 @@ def file_restarts(ready, mixed, op, areas, original, old, target, new, sample, u
             disk.write_bytes(image)
             # Stop at the last stream page and at each new slot. A
             # restart while still at step one must repeat all erases.
+            barriers = sum(1 for _ in erase_batches(streams))
             for slot in (0,1):
-                assert invoke(pause=(len(streams)+255)//256+slot)==experiment(
+                assert invoke(pause=barriers+slot)==experiment(
                     image,f'finish {len(streams)+slot}')
             assert invoke(pause=1)==experiment(image,f'finish {len(streams)+2}')
             fixed = invoke(pause=len(maps))
@@ -3098,7 +3114,7 @@ def file_restarts(ready, mixed, op, areas, original, old, target, new, sample, u
             op = header[40:56]
             assert invoke('check-actual',check=b'phase=1 cleanup=0 side=source')==initial
             # The first incomplete run has no published checkpoint.
-            partial = invoke('plan', pause=4)
+            partial = invoke('plan', pause=1)
             assert block(partial,a) == block(initial,a) and block(partial,a+1) == header
             m, _, _, count = unpack_from('<4Q',header,112)
             runs = (unpack_from('<4Q', partial, m*B + 32*i) for i in range(count))
@@ -3110,7 +3126,7 @@ def file_restarts(ready, mixed, op, areas, original, old, target, new, sample, u
             del initial,partial
             # Complete S, its root and both headers. The next restart must
             # bypass projection and use this verified checkpoint.
-            saved = invoke('plan', pause=length+3)
+            saved = invoke('plan', pause=(length+255)//256+3)
             assert block(saved,a) == block(saved,b) == seal(block(saved,a))
             assert unpack_from('<IIQQ',block(saved,a),16) == (1,0,2,1)
             assert invoke('check-actual',check=b'phase=1 cleanup=0 side=source')==saved

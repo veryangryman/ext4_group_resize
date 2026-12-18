@@ -96,6 +96,7 @@ impl<'a> View<'a> {
                 Ok(())
             },
         )
+        .map(|census| census.root)
     }
 
     pub fn scan(&self, limit: usize) -> Result<(Header, Checked)> {

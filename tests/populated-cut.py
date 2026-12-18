@@ -21,8 +21,9 @@ def build():
         raise SystemExit('replay implementation changed')
     batch.write_text(text.replace(write, write+'''
             if h.phase == APPLYING && h.progress == h.batches() / 2
-                && rows.len() == 8 && std::ptr::eq(p, &rows[3]) {
-                eprintln!("cut_after=4 width=8 progress={} batches={}", h.progress, h.batches());
+                && rows.len() >= 2 && std::ptr::eq(p, &rows[rows.len() / 2 - 1]) {
+                eprintln!("cut_after={} width={} progress={} batches={}",
+                          rows.len() / 2, rows.len(), h.progress, h.batches());
                 loop { std::thread::park(); }
             }'''))
     sp.run(['cargo', 'build', '--locked', '--offline', '--release', '--features', 'device',
@@ -36,11 +37,12 @@ def cut(args):
                    '--progress=off', *args], stderr=sp.PIPE, text=True) as child:
         for line in child.stderr:
             print(line, end='', flush=True)
-            hit = re.fullmatch(r'cut_after=4 width=8 progress=(\d+) batches=(\d+)\n', line)
+            hit = re.fullmatch(r'cut_after=(\d+) width=(\d+) progress=(\d+) batches=(\d+)\n', line)
             if hit:
                 child.kill()
-                progress, total = map(int, hit.groups())
-                if child.wait() == -signal.SIGKILL and 0 < progress == total // 2:
+                written, width, progress, total = map(int, hit.groups())
+                if (child.wait() == -signal.SIGKILL and 0 < progress == total // 2
+                        and 0 < written == width // 2):
                     return
                 break
     raise SystemExit('did not interrupt the middle batch')

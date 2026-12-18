@@ -31,8 +31,8 @@ def run(*args):
     return p.stdout
 
 
-def call(cmd, *args, op=None, error=None, trace=None, path=f, isolated=True):
-    argv = [exe, cmd, '--image', path, *args]
+def call(cmd, *args, op=None, error=None, trace=None, path=f, isolated=True, tool=exe):
+    argv = [tool, cmd, '--image', path, *args]
     if cmd != 'status' and isolated:
         argv.append('--isolated')
     if op:
@@ -266,8 +266,8 @@ for prepare in [False, True]:
         candidate = dict(re.findall(r'(\w+)=(\d+)', estimate.decode().splitlines()[0]))
         assert int(candidate['map_memory_mib']) == budget
         bound = dict(re.findall(r'(\w+)=(\d+)', estimate.decode().splitlines()[1]))
-        assert 0 < int(bound['directory_blocks']) * 1023 == int(bound['walk_rows_bound'])
-        assert int(bound['expected_refs']) == 7  # two dirs, one child dir and two file names
+        assert int(bound['directory_blocks']) * 1023 > int(bound['walk_rows_bound']) == 21
+        assert int(bound['expected_refs']) == int(bound['refs_bound']) == 7
         assert int(bound['page_limit']) == 2**32 - 1
         assert int(bound['row_limit']) == 2**32 - 1
         assert int(bound['merge_count_bits']) == 32
@@ -550,6 +550,69 @@ def check_plan():
     return ready
 
 
+def plan_faults():
+    # Locate all three live streams by their v5 prefix in the release trace.
+    # Their addresses are stable across the fresh operation IDs.
+    args = ['prepare', '--ipg=2048', *opt]
+    f.write_bytes(original)
+    log = call(*args, trace=0)
+    check_plan()
+    length = len(frames()[-1][2]) // B
+    assert length > 256 and length % 256
+    records = re.findall(r'audit_io (\d+) 4096 4096 \d+ \d+ (\d+)', log)
+    pages = [int(addr)//B for addr, _ in records]
+    starts = [i for i, (_, prefix) in enumerate(records) if prefix == '1']
+    assert len(starts) == 3 and starts[-1]+length+2 == len(records)
+    mirror.unlink()
+    for progress, start in enumerate(starts):
+        for fault in ('early', 'late', 'short', 'read', 'tail'):
+            end = start + (length if fault == 'tail' else 256)
+            settings = dict(env, LD_PRELOAD='/tmp/short-write.so', E4GR_AUDIT_AT='0')
+            if fault == 'short':
+                end -= 1
+                settings.update(E4GR_AUDIT_AT=str(end), E4GR_AUDIT_BYTES='512')
+                message = b'short write: 512'
+            elif fault == 'read':
+                hit = pages[start+127]
+                settings.update(E4GR_AUDIT_READ_AFTER=str(end), E4GR_AUDIT_READ_EIO=str(hit))
+                message = f'audit_read_eio {hit*B}'.encode()
+            else:
+                settings.update(E4GR_AUDIT_SYNC_AFTER=str(end))
+                if fault == 'late':
+                    settings.update(E4GR_AUDIT_SYNC_LATE='1')
+                message = f'audit_sync_eio {end} late={int(fault == "late")}'.encode()
+            f.write_bytes(original)
+            p = sp.run([exe, *args, '--image', f, '--isolated'], env=settings,
+                       capture_output=True, timeout=60)
+            assert p.returncode == 1 and message in p.stderr, (progress, fault, p.stderr[-500:])
+            assert [int(x)//B for x in re.findall(rb'audit_io (\d+) ', p.stderr)] == pages[:end]
+            s = status(1)
+            assert int(s['progress']) == progress and s['copies'] == '2'
+            assert 'comparison=matched' in mirror_status()
+            assert len(frames()) == progress+2 and not frames()[-1][2]
+            if fault == 'early':
+                # Simulate lost and torn pages in arbitrary order.
+                damaged = bytearray(f.read_bytes())
+                for i, addr in enumerate(pages[start:end]):
+                    if i % 3 == 0:
+                        damaged[addr*B:(addr+1)*B] = original[addr*B:(addr+1)*B]
+                    elif i % 3 == 1:
+                        damaged[addr*B:addr*B+512] = b'X'*512
+                f.write_bytes(damaged)
+            result = call('resume', *opt, op=s['op'], trace=0)
+            assert f'planning resumed={progress} projected={str(progress == 0).lower()}' in result
+            replay = [int(x)//B for x in re.findall(r'audit_io (\d+) 4096 4096', result)]
+            assert replay[-(length+2):] == pages[starts[-1]:]
+            if progress:
+                assert replay == pages[start:]
+            check_plan()
+            call('rollback', *opt, op=s['op'])
+            clean(512)
+            mirror.unlink()
+    print(f'plan batches: L={length}, S/D0/D1, 15 faults, mirror, resume and rollback OK', flush=True)
+
+
+plan_faults()
 f.write_bytes(original)
 for path in [f, 'alias', 'payload', 'missing/subdir/file', '/dev/null']:
     call('prepare', '--ipg=64', '--journal-mirror', path, error='journal mirror:')
@@ -860,7 +923,7 @@ def replay_fault(cmd, phase, start, saved, reference, fault, switch=False):
     records = [int(x)//B for x in re.findall(r'audit_io (\d+) 4096 4096', reference)]
     end = nth(reference, phase, 2)-1
     targets = records[2:end]
-    assert len(targets) == 8 and 0 not in targets
+    assert len(targets) == min(64, u64(body, 24)-1) and 0 not in targets
     assert all(start[i*B:(i+1)*B] != (verified if phase == 3 else disk)[i*B:(i+1)*B]
                for i in targets)
     settings = dict(env, LD_PRELOAD='/tmp/short-write.so', E4GR_AUDIT_AT='0')
@@ -1014,6 +1077,37 @@ other_version = '0.0.0-cross-test'
 for tool, v in [(exe, version), (second_exe, other_version)]:
     assert run(tool, '--version').decode().strip() == (
         f'ext4-group-convert {v} build_id={sha256(tool.read_bytes()).hexdigest()}')
+
+# Interrupt two different writers halfway through batch two. Replay with
+# the current release must start at the saved boundary, including width 8.
+for creator, width in [(second_exe, 8), (exe, 64)]:
+    call('prepare', '--ipg=2048', '--pause-before-commit', *opt, tool=creator)
+    op = status(2)['op']
+    header = check_plan()
+    assert unpack_from('<I', header, 2580) == (width,)
+    plan = frames()[-1][2]
+    count, _, batches = unpack_from('<3Q', plan, 24)
+    assert count > 2*width+1 and batches == (count-1+width-1)//width+1
+    rows = [unpack_from('<QQI', plan, B*(1+i//46)+88*(i%46)) for i in range(count)]
+    targets = [addr for addr, _, _ in rows]
+    empty = batches - len({batch for _, batch, protected in rows if protected})
+    assert empty > 0
+    assert targets[-1] == 0
+    call('apply', *opt, op=op, tool=creator, trace=4+width+width//2, error='short write')
+    assert status(3)['progress'] == '1'
+    replay = call('resume', *opt, op=op, trace=0)
+    writes = [int(x)//B for x in re.findall(r'audit_io (\d+) 4096 4096', replay)]
+    assert writes[:width] == targets[width:2*width]
+    assert len(writes) == count-width+2*(batches-1)+2
+    status(4)
+    assert all(unpack_from('<I', h, 2580) == (width,) for _, h, _ in frames())
+    undo = call('rollback', *opt, op=op)
+    assert f'replayed direction=undo start=0 end={batches} empty={empty}' in undo
+    clean(512)
+    mirror.unlink()
+    f.write_bytes(original)
+    print(f'replay width={width}: torn second batch, restart, rollback empty={empty} OK', flush=True)
+
 call('prepare', '--ipg=64', '--map-memory-mib=1', '--pause-before-commit', *opt)
 op = status(2)['op']
 ready = check_plan()
@@ -1164,11 +1258,11 @@ clean(512)
 print('reserve-range: J and W relocated, 81 ranges, restart, mirror, rollback and commit OK')
 
 
-# Exercise a complete erase batch and a short tail on a real release file.
+# Grow enough to exercise the first MiB, a full 16 MiB batch and a short tail.
 # Decode the physical order independently before losing the map to cleanup.
 mirror.unlink()
 f.write_bytes(small)
-call('convert', '--ipg=512', '--pause-before-commit', *opt)
+call('convert', '--ipg=5888', '--pause-before-commit', *opt)
 op = status(4)['op']
 verified, later = f.read_bytes(), mirror.read_bytes()
 _, h, mapping = frames()[0]
@@ -1176,7 +1270,8 @@ streams = []
 for i in range(u64(h, 136)):
     stream, offset, start, length = unpack_from('<4Q', mapping, 32*i)
     streams.extend(range(start, start+length))
-assert len(streams) > 256 and len(streams) % 256 and len(set(streams)) == len(streams)
+assert 256+4096 < len(streams) < 256+2*4096 and len(set(streams)) == len(streams)
+boundaries = [0, 256, 256+4096, len(streams)]
 maps = [base+i for base in unpack_from('<QQ', h, 112) for i in range(u64(h, 128))]
 log = call('commit', *opt, op=op, trace=0)
 order = [int(x)//B for x in re.findall(r'audit_io (\d+) 4096 4096', log)]
@@ -1186,7 +1281,7 @@ reference = f.read_bytes()
 assert all(reference[i*B:(i+1)*B] == bytes(B) for i in streams+maps)
 
 
-def erase_fault(at, fault):
+def erase_fault(at, fault, first=None):
     f.write_bytes(verified)
     mirror.write_bytes(later)
     settings = dict(env, LD_PRELOAD='/tmp/short-write.so', E4GR_AUDIT_AT='0')
@@ -1213,7 +1308,7 @@ def erase_fault(at, fault):
     if fault == 'early':
         # A failed barrier need not persist a prefix. Model arbitrary loss
         # within this batch after killing the writer.
-        first = ((at-3)//256)*256
+        assert first is not None
         for i in streams[first:at-2:2]:
             partial[i*B:(i+1)*B] = b'X'*B
         f.write_bytes(partial)
@@ -1221,13 +1316,14 @@ def erase_fault(at, fault):
     retry = call('resume', *opt, op=op, trace=0)
     assert [int(x)//B for x in re.findall(r'audit_io (\d+) ', retry)] == order[2:]
     assert f.read_bytes() == reference
-    clean(512)
+    clean(5888)
 
 
-for at in (2+256, 2+len(streams)):
+for first, end in zip(boundaries, boundaries[1:]):
+    at = 2+end
     for fault in ('early', 'late', 'short', streams[at-3]):
-        erase_fault(at, fault)
-erase_fault(2+257, 'short')
+        erase_fault(at, fault, first)
+    erase_fault(3+first, 'short')
 # A read failure in the final sweep of an already verified batch.
 erase_fault(2+len(streams), streams[0])
-print('cleanup: short writes, both barrier outcomes, readback and final sweep, cold resume OK')
+print(f'cleanup: {len(streams)} pages, short writes, both barrier outcomes, readback and final sweep, cold resume OK')

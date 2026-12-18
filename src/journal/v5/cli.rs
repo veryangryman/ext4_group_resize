@@ -44,6 +44,9 @@ Reserve free ext4 blocks [START, END) for this operation only. Adjacent ranges m
 At most 81 disjoint ranges. Restarts use the saved ranges automatically.
 Use --memory-gib N to override half of MemTotal. Never mount an active target.";
 
+#[cfg(e4gr_v6)]
+use crate::journal::v6::device as v6;
+
 struct Request {
     #[cfg(e4gr_device)]
     device: Option<crate::device::Selection>,
@@ -51,6 +54,7 @@ struct Request {
     path: PathBuf,
     mirror: Option<PathBuf>,
     receipt: Option<String>,
+    receipt_file: Option<PathBuf>,
     action: String,
     op: String,
     command: String,
@@ -60,23 +64,35 @@ struct Request {
     dry_run: bool,
 }
 
-fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Request> {
+fn parse(mut args: impl Iterator<Item = std::ffi::OsString>, v6: bool) -> Result<Request> {
     let cmd = args
         .next()
         .and_then(|v| v.into_string().ok())
         .ok_or("missing command")?;
     let mut path = None;
     let mut mirror = None;
+    let mut receipt_file = None;
+    require(cmd != "dry-run" || v6, "dry-run requires v6")?;
+    let erase_boundary = matches!(cmd.as_str(), "finish-boundary" | "cancel-boundary");
+    require(!erase_boundary || v6, "boundary cleanup requires v6")?;
+    let boundary = cmd == "check-boundary" || erase_boundary;
+    let preview = cmd == "dry-run";
     let mut opts = BTreeMap::new();
     let mut excluded = Vec::new();
     while let Some(arg) = args.next() {
         let key = arg.into_string().map_err(|_| "expected option")?;
         let flag = key.split('=').next().unwrap();
-        if matches!(flag, "--image" | "--journal-mirror") {
-            let target = if flag == "--image" {
-                &mut path
-            } else {
-                &mut mirror
+        if matches!(flag, "--image" | "--journal-mirror" | "--receipt-file") {
+            let target = match flag {
+                "--image" => &mut path,
+                "--journal-mirror" => &mut mirror,
+                _ => {
+                    require(
+                        v6 && boundary,
+                        "--receipt-file requires a v6 boundary command",
+                    )?;
+                    &mut receipt_file
+                }
             };
             if target.is_some() {
                 return Err(format!("duplicate {flag}"));
@@ -130,8 +146,8 @@ fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Request> 
         )?;
         if key == "--reserve-range" {
             require(
-                matches!(cmd.as_str(), "prepare" | "convert"),
-                "--reserve-range requires prepare or convert",
+                preview || matches!(cmd.as_str(), "prepare" | "convert"),
+                "--reserve-range requires prepare, convert or v6 dry-run",
             )?;
             excluded.push(crate::block_range(&key, &value)?);
         } else {
@@ -178,14 +194,26 @@ fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Request> 
     }
     let dry_run = cmd == "repair-journal" && opts.remove("--dry-run").is_some();
     require(
+        !preview || mirror.is_none(),
+        "v6 dry-run cannot use a mirror",
+    )?;
+    require(
         cmd != "repair-journal" || mirror.is_some(),
         "repair-journal requires --journal-mirror FILE",
     )?;
-    let receipt = if cmd == "check-boundary" {
+    let receipt = if boundary {
         let value = opts.remove("--receipt");
         require(
-            value.is_some() || mirror.is_some(),
-            "check-boundary requires --receipt or --journal-mirror",
+            value.is_none() || receipt_file.is_none(),
+            "choose --receipt or --receipt-file",
+        )?;
+        require(
+            value.is_some() || receipt_file.is_some() || mirror.is_some(),
+            if v6 {
+                "boundary command requires --receipt, --receipt-file or --journal-mirror"
+            } else {
+                "check-boundary requires --receipt or --journal-mirror"
+            },
         )?;
         value
     } else {
@@ -200,7 +228,7 @@ fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Request> 
     };
     let action = match cmd.as_str() {
         "status" => cmd,
-        "prepare" | "convert" => {
+        "prepare" | "convert" | "dry-run" => {
             if let Some(value) = opts.remove("--map-memory-mib") {
                 start.map_memory_mib = value
                     .parse::<usize>()
@@ -226,8 +254,8 @@ fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Request> 
             )?;
             action
         }
-        "check-boundary" | "repair-journal" | "resume" | "apply" | "commit" | "rollback"
-        | "cancel" | "rebind" | "adopt-copy" => {
+        "check-boundary" | "finish-boundary" | "cancel-boundary" | "repair-journal" | "resume"
+        | "apply" | "commit" | "rollback" | "cancel" | "rebind" | "adopt-copy" => {
             op = opts.remove("--op").ok_or("missing --op")?;
             command = opts.remove("--command-id").unwrap_or_else(|| op.clone());
             crate::manifest::decode_hex::<16>(&op)?;
@@ -270,6 +298,7 @@ fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Request> 
         path,
         mirror,
         receipt,
+        receipt_file,
         action,
         op,
         command,
@@ -284,7 +313,7 @@ fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Request> 
 #[test]
 fn device_selection_is_explicit() {
     let selected = "--device /dev/node --expect-uuid 01234567-89ab-cdef-8123-0123456789ab";
-    let request = |s: &str| parse(s.split_whitespace().map(Into::into));
+    let request = |s: &str| parse(s.split_whitespace().map(Into::into), false);
     assert!(
         request(&format!("status {selected}"))
             .unwrap()
@@ -314,6 +343,60 @@ fn device_selection_is_explicit() {
         format!("adopt-copy {selected} --isolated"),
     ] {
         assert!(request(&args).is_err(), "{args}");
+    }
+}
+
+#[cfg(all(test, e4gr_v6))]
+#[test]
+fn preview_and_receipt_options_are_v6_only() {
+    let parse_for = |v6, command: &str| {
+        let args = format!(
+            "{command} --device /dev/node --expect-uuid 01234567-89ab-cdef-8123-0123456789ab --isolated"
+        );
+        parse(args.split_whitespace().map(Into::into), v6)
+    };
+    let preview = "dry-run --ipg 896 --reserve-range 20..25";
+    let boundary = "check-boundary --op 00000000000000000000000000000000 --receipt-file=f";
+    let finish = "finish-boundary --op 00000000000000000000000000000000";
+    let cancel = "cancel-boundary --op 00000000000000000000000000000000";
+    let repair = "repair-journal --op 00000000000000000000000000000000";
+    let with_file = format!("{repair} --journal-mirror f");
+    assert!(!parse_for(true, &with_file).unwrap().dry_run);
+    assert!(
+        parse_for(true, &format!("{with_file} --dry-run"))
+            .unwrap()
+            .dry_run
+    );
+    assert!(parse_for(true, repair).is_err());
+    assert!(parse_for(true, &format!("{with_file} --dry-run --dry-run")).is_err());
+    for command in [
+        preview,
+        boundary,
+        &format!("{finish} --journal-mirror f"),
+        &format!("{finish} --receipt-file f"),
+        &format!("{cancel} --receipt-file f"),
+        &format!("{cancel} --journal-mirror f"),
+    ] {
+        assert!(parse_for(false, command).is_err());
+        assert!(parse_for(true, command).is_ok());
+    }
+    for command in [
+        format!("{preview} --journal-mirror f"),
+        format!("{preview} --receipt-file f"),
+        format!("{boundary} --receipt 00"),
+        format!("{boundary} --receipt-file g"),
+        finish.into(),
+        cancel.into(),
+        "cancel-boundary --receipt-file f".into(),
+        format!("{cancel} --receipt 00 --receipt-file f"),
+        format!("{cancel} --receipt 00 --ipg 64"),
+        "finish-boundary --receipt-file f".into(),
+        format!("{finish} --receipt 00 --receipt-file f"),
+        format!("{finish} --receipt 00 --ipg 64"),
+        "prepare --dry-run --ipg 896".into(),
+        "dry-run".into(),
+    ] {
+        assert!(parse_for(true, &command).is_err(), "{command}");
     }
 }
 
@@ -377,6 +460,12 @@ pub fn converter_main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(e4gr_v6)]
+    let (v6_mode, args) = if args.first().is_some_and(|v| v == "v6") {
+        (true, args.into_iter().skip(1).collect::<Vec<_>>())
+    } else {
+        (false, args)
+    };
     if args.len() == 1 && args[0] == "--version" {
         return match provenance::writer()
             .and_then(|(v, id)| reportln!("ext4-group-convert {v} build_id={}", binding::hex(&id)))
@@ -389,21 +478,57 @@ pub fn converter_main() -> ExitCode {
         };
     }
     if args.len() == 1 && args.first().is_some_and(|a| a == "--help") {
+        #[cfg(e4gr_v6)]
+        if v6_mode {
+            return if reportln!("{}", v6::USAGE).is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(e4gr_v6)]
+        if reportln!("Experimental v6 device commands: ext4-group-convert v6 --help").is_err() {
+            return ExitCode::FAILURE;
+        }
         return if reportln!("{DEVICE_USAGE}{USAGE}").is_ok() {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
         };
     }
-    let req = match parse(args.into_iter()) {
+    #[cfg(e4gr_v6)]
+    if v6_mode
+        && args.iter().any(|a| {
+            a.to_str().is_some_and(|s| {
+                matches!(
+                    s.split('=').next(),
+                    Some("--map-memory-mib" | "--inspect-binding")
+                )
+            })
+        })
+    {
+        let _ = writeln!(std::io::stderr().lock(), "unsupported v6 option");
+        return ExitCode::from(2);
+    }
+    #[cfg(not(e4gr_v6))]
+    let v6_mode = false;
+    let req = match parse(args.into_iter(), v6_mode) {
         Ok(r) => r,
         Err(e) => {
+            #[cfg(e4gr_v6)]
+            if v6_mode {
+                let _ = writeln!(std::io::stderr().lock(), "{e}\n{}", v6::USAGE);
+                return ExitCode::from(2);
+            }
             let _ = writeln!(std::io::stderr().lock(), "{e}\n{DEVICE_USAGE}{USAGE}");
             return ExitCode::from(2);
         }
     };
     // A redirected diagnostic stream must not itself mutate the image.
-    for path in std::iter::once(&req.path).chain(req.mirror.iter()) {
+    for path in std::iter::once(&req.path)
+        .chain(req.mirror.iter())
+        .chain(req.receipt_file.iter())
+    {
         let Ok(m) = fs::metadata(path) else { continue };
         for fd in [1, 2] {
             if fs::metadata(format!("/proc/self/fd/{fd}"))
@@ -420,6 +545,25 @@ pub fn converter_main() -> ExitCode {
         mode
     };
     let result = meter::run(display, || {
+        #[cfg(e4gr_v6)]
+        if v6_mode {
+            return crate::memory::with_target(req.memory, || {
+                v6::Request {
+                    selection: req.device.ok_or("v6 requires --device")?,
+                    path: req.path,
+                    action: req.action,
+                    op: req.op,
+                    command: req.command,
+                    mirror: req.mirror,
+                    repair_preview: req.dry_run,
+                    receipt: req.receipt,
+                    receipt_file: req.receipt_file,
+                    verify: req.start.verify,
+                    excluded: req.start.excluded,
+                }
+                .run()
+            });
+        }
         run(req)?;
         #[cfg(not(test))]
         crate::output::check_progress()?;

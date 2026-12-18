@@ -49,6 +49,8 @@ pub struct Extent {
 
 type Handle = *mut c_void;
 unsafe extern "C" {
+    #[cfg(e4gr_v6)]
+    fn egr_peak_rss_kib(children: c_int) -> c_long;
     fn egr_device_geometry(fd: c_int, bytes: *mut u64, seq: *mut u64, sector: *mut c_int) -> c_int;
     fn egr_index_dir(path: *const std::ffi::c_char) -> c_int;
     fn egr_available_bytes(fd: c_int, bytes: *mut u64) -> c_int;
@@ -93,6 +95,12 @@ pub fn index_dir(path: &std::path::Path) -> Result<File> {
         ));
     }
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(e4gr_v6)]
+pub fn peak_rss_kib(children: bool) -> Option<u64> {
+    // SAFETY: getrusage uses only a local output struct in the C shim.
+    u64::try_from(unsafe { egr_peak_rss_kib(children.into()) }).ok()
 }
 
 pub fn available_bytes(dir: &File) -> Option<u64> {

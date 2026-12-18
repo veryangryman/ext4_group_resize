@@ -6,9 +6,18 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/statvfs.h>
 #include <linux/fs.h>
 #include <ext2fs/ext2fs.h>
+
+long egr_peak_rss_kib(int children)
+{
+    struct rusage usage;
+    if (getrusage(children ? RUSAGE_CHILDREN : RUSAGE_SELF, &usage))
+        return -1;
+    return usage.ru_maxrss;
+}
 
 int egr_device_geometry(int fd, uint64_t *bytes, uint64_t *seq, int *sector)
 {

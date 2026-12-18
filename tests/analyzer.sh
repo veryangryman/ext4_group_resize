@@ -42,6 +42,9 @@ if [[ $E4GR_SUITE == converter ]]; then
     # disposable namespace. No test-only controls in either executable.
     mkdir /tmp/other-version
     cp -R src native build.rs /tmp/other-version/
+    # Generate a journal with the previous replay width for restart tests.
+    sed -i 's/^const REPLAY_BATCH: usize = 64;$/const REPLAY_BATCH: usize = 8;/' \
+        /tmp/other-version/src/journal/v5/live.rs
     for manifest in Cargo.toml Cargo.lock; do
         sed 's/^version = "[^"]*"$/version = "0.0.0-cross-test"/' "$manifest" > "/tmp/other-version/$manifest"
     done

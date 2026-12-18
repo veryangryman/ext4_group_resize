@@ -16,6 +16,8 @@ const HEADER: usize = 16;
 pub(crate) const PAGE_DATA: usize = PAGE - HEADER;
 pub(crate) const SORT_RESERVE: usize = 768 << 10;
 pub(crate) const MAX_SORT_RECORD: usize = 32;
+pub(crate) const SPAN_RECORD: usize = Span::SIZE;
+pub(crate) const REFERENCE_RECORD: usize = Reference::SIZE;
 pub(crate) const FAN_IN: usize = 8;
 // Two 12-page sort caches, 48 target pages, 16 directory pages, plus
 // cache metadata, merge cursors and the bounded resize-inode pointer list.
@@ -518,6 +520,8 @@ impl<T: Record> Index<T> {
 }
 
 pub(crate) struct Runs<T: Sortable> {
+    #[cfg(test)]
+    v6: Option<crate::journal::indexes::Stream>,
     sorted: Paged<T>,
     spare: Paged<T>,
     width: usize,
@@ -539,8 +543,8 @@ impl<T: Sortable> Runs<T> {
         width: usize,
         spans: &mut Vec<T>,
     ) -> Result<Self> {
-        // The bootstrap estimate uses this bound both for sort width
-        // and for the number of records fitting on a checkpoint page.
+        // The bootstrap estimate uses the native bound for run width.
+        // Disk pages use each stream's encoded T::SIZE.
         const {
             assert!(size_of::<T>() <= MAX_SORT_RECORD && T::SIZE <= MAX_SORT_RECORD);
         }
@@ -558,6 +562,8 @@ impl<T: Sortable> Runs<T> {
             spare,
             width,
             passes: 0,
+            #[cfg(test)]
+            v6: crate::journal::indexes::Stream::start(),
             #[cfg(any(test, feature = "converter"))]
             checkpoint: crate::journal::merge::Stream::start(),
         })
@@ -577,6 +583,10 @@ impl<T: Sortable> Runs<T> {
         Ok(())
     }
     fn flush(&mut self, spans: &mut Vec<T>) -> Result<()> {
+        #[cfg(test)]
+        if let Some(stream) = &self.v6 {
+            return stream.initial(self.width, spans, &mut self.sorted);
+        }
         spans.sort_unstable_by_key(T::key);
         for s in spans.drain(..) {
             self.sorted.push(s)?;
@@ -607,6 +617,22 @@ impl<T: Sortable> Runs<T> {
             let first = self.spare.len() / chunk * chunk;
             for start in (first..n).step_by(chunk) {
                 let end = n.min(start.saturating_add(chunk));
+                #[cfg(test)]
+                let pending = if let Some(stream) = &self.v6 {
+                    let Some(piece) = stream.merge(
+                        self.passes + 1,
+                        width,
+                        start..end,
+                        &self.sorted,
+                        &mut self.spare,
+                    )?
+                    else {
+                        continue;
+                    };
+                    Some(piece)
+                } else {
+                    None
+                };
                 let mut heads = [None; FAN_IN];
                 for (id, i) in (start..end).step_by(width).enumerate() {
                     let stop = end.min(i.saturating_add(width));
@@ -647,6 +673,10 @@ impl<T: Sortable> Runs<T> {
                         }
                         prefix.save(&self.spare, taken)?;
                     }
+                }
+                #[cfg(test)]
+                if let Some(piece) = pending {
+                    piece.save(&self.spare)?;
                 }
             }
             if self.spare.len() != n {

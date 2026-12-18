@@ -6,7 +6,7 @@ use std::{fs::File, io::Read};
 
 type Id = [u8; 16];
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub(in crate::journal) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

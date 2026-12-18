@@ -8,6 +8,9 @@ mod pool;
 #[cfg(any(test, feature = "converter"))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod v5;
+#[cfg(any(test, e4gr_v6))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod v6;
 use crate::{Result, geometry::BLOCK, image::Grid, inventory::Checked};
 use pool::Pool;
 pub(crate) use pool::{Probes, difference};
@@ -16,6 +19,8 @@ use std::{cmp::Reverse, io::Write, ops::Range};
 pub use v5::cli::converter_main;
 #[cfg(any(test, feature = "converter"))]
 pub(crate) use v5::merge;
+#[cfg(test)]
+pub(crate) use v6::indexes;
 
 type Area = Range<u64>;
 const ROWS: u64 = 128;

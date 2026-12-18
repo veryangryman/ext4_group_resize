@@ -13,8 +13,10 @@ use std::{
 
 #[cfg(e4gr_qemu)]
 mod guest;
+mod plan_batch;
 #[cfg(e4gr_device)]
 mod primary;
+pub(super) use plan_batch::PlanBatch;
 
 const EIO: i32 = 5; // Linux
 
@@ -205,6 +207,25 @@ pub(super) struct FileBlocks {
 }
 
 impl FileBlocks {
+    #[cfg(test)]
+    pub fn lab(file: File) -> Result<Self> {
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        require(
+            meta.is_file() && meta.nlink() == 0 && meta.len().is_multiple_of(BS as u64),
+            "expected private anonymous file",
+        )?;
+        Ok(Self {
+            blocks: meta.len() / BS as u64,
+            file,
+            pause_after: None,
+            before_sync: false,
+            #[cfg(feature = "converter")]
+            mirror: None,
+            #[cfg(e4gr_device)]
+            claim: None,
+        })
+    }
+
     #[cfg(test)]
     pub fn open(read_only: bool) -> Result<Self> {
         Self::open_image(std::path::Path::new("live.img"), read_only)

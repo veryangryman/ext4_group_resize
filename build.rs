@@ -17,10 +17,14 @@ fn pkg(flag: &str) -> String {
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(e4gr_qemu)");
     println!("cargo:rustc-check-cfg=cfg(e4gr_device)");
+    println!("cargo:rustc-check-cfg=cfg(e4gr_v6)");
     // Keep the guest controller's device allowlist independent of Cargo features.
     if env::var_os("CARGO_FEATURE_DEVICE").is_some() && env::var_os("CARGO_CFG_E4GR_QEMU").is_none()
     {
         println!("cargo:rustc-cfg=e4gr_device");
+        if env::var_os("CARGO_FEATURE_DEVICE_V6").is_some() {
+            println!("cargo:rustc-cfg=e4gr_v6");
+        }
     }
     println!("cargo:rustc-check-cfg=cfg(e4gr_manifest_profile)");
     println!("cargo:rerun-if-changed=native/ext4.c");

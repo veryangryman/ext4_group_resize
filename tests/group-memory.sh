@@ -101,10 +101,19 @@ def bootstrap(image):
                        f'--ipg={ipg}', f'--inode-policy={policy}', *extra],
                       capture_output=True, text=True)
 
-    old = estimate(512, 'hybrid', '--map-memory-mib=1')
-    assert old.returncode == 1 and 'bootstrap capacity:' in old.stderr, old.stderr
-    assert ' kept_gaps=2048 ' in old.stderr and ' map_memory_mib=1 ' in old.stderr
-    print('1 MiB:', old.stderr.strip(), flush=True)
+    small = estimate(896, 'hybrid', '--map-memory-mib=1')
+    assert small.returncode == 1 and 'bootstrap capacity:' in small.stderr, small.stderr
+    assert ' kept_gaps=2048 ' in small.stderr and ' map_memory_mib=1 ' in small.stderr
+    print('1 MiB 896:', small.stderr.strip(), flush=True)
+    small = estimate(512, 'hybrid', '--map-memory-mib=1')
+    assert small.returncode == 0, small.stderr
+    header, bound = small.stdout.splitlines()[:2]
+    print('1 MiB 512:', header, bound, flush=True)
+    fields = dict(re.findall(r'(\w+)=(\d+)', bound))
+    assert ' kept_gaps=2048 ' in header
+    assert int(fields['table_read_blocks']) == groups*128-1
+    assert int(fields['table_stale_blocks']) == 0
+    assert int(fields['initial_copy_blocks'])-int(fields['copy_blocks']) == groups*32-2
     for ipg in (512, 896):
         for policy in ('hybrid', 'full'):
             result = estimate(ipg, policy)
@@ -114,6 +123,7 @@ def bootstrap(image):
             assert int(fields['map_memory_mib']) == 64
             assert int(fields['kept_gaps']) > 2048
             assert int(fields['reserved_blocks']) > 322119680
+            assert 'initial_copy_blocks=' not in result.stdout
             assert f'bootstrap_bound=write_set ipg={ipg} policy={policy} ' in result.stdout
             print(ipg, policy, header, flush=True)
     print('peak child RSS KiB (including mkfs)', resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)

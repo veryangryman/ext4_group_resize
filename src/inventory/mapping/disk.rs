@@ -16,6 +16,8 @@ use crate::{
 use keys::Keys;
 use std::io::{self, Write};
 
+pub(crate) const BODY_RECORD: usize = Body::SIZE;
+
 #[derive(Clone, Copy)]
 struct Body {
     owner: u32,
@@ -558,6 +560,11 @@ impl<'a> Plan<'a> {
         }
         if baseline.is_some_and(|s| all.score > s) {
             return Err("full score worse than hybrid".into());
+        }
+        #[cfg(any(test, e4gr_v6))]
+        if crate::sample::feed::selected(key) == Some(true) {
+            let rows = (0..dest.len()).map(|i| Ok((self.objects.get(i)?.ino, dest.get(i)?)));
+            crate::sample::feed::checked(p.assignment(layout, rows, key, baseline, all.score)?)?;
         }
         let (mut dir_blocks, mut dirs, mut extent_nodes) = (0u64, 0u64, 0u64);
         for row in p.map.map.rows().iter() {

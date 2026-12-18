@@ -24,7 +24,7 @@ class HeaderDisk(faults['ReplayDisk']):
         return super().process(file, cmd, offset, size, data)
 
 
-def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, contents, *, scenario):
+def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, contents, *, scenario, target_ipg):
     block, seal = fixture['block'], fixture['seal']
 
     def filesystem(raw):
@@ -39,7 +39,7 @@ def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, c
     op, areas = invoke('prepare', phase=2, replay=True, completed_checks=1, check=b'paused PREPARED')
     prepared = disk.read_bytes()
     ready = filesystem(prepared)
-    slots, groups, redo, undo = faults['decode_plan'](source, ready, used, areas, fixture, plan, 64)
+    slots, groups, redo, undo = faults['decode_plan'](source, ready, used, areas, fixture, plan, target_ipg)
     assert set(redo) == undo
 
     def run(action, **kwargs):
@@ -54,11 +54,11 @@ def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, c
     applied = run('apply', phase=3, targets=redo, writes=undo, cut=2+3*len(groups))
     verified = run('resume', phase=4, targets=redo, writes=set(), completed_checks=1,
                    check=b'paused VERIFIED')
-    check(verified, 64)
+    check(verified, target_ipg)
     header, (a,b,c,d), _, fixed, erase, tail = cleanup_schedule(filesystem(verified), fixture, slots, areas)
     clean = run('commit', targets=redo, writes=set(), barriers=[{a},{b}]+erase+[{c},{d}]+tail,
                 check=b'cleaned phase=6')
-    check(clean, 64)
+    check(clean, target_ipg)
     disk.write_bytes(verified)
     rolled = rollback()
     check(rolled, 512)

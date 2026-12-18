@@ -10,6 +10,7 @@ description = "Read-only inode density analysis for local ext4 images"
 [features]
 converter = []
 device = ["converter"]
+device-v6 = ["device"]
 
 [[bin]]
 name = "ext4-group-convert"

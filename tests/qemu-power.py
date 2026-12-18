@@ -268,7 +268,7 @@ def boot(kernel, disk, op, action, cut=0, side='after', check=None, refusal=None
                 access = {'status': 'status', 'repair-journal': 'dry' if dry_run else 'repair'}
                 args[-1] += f' guest_mirror={access.get(action, "update")} mirror_ro={int(mirror_ro)}'
             if action in ('prepare', 'convert'):
-                assert (target_ipg == 64 or (fragmented and target_ipg == 256)
+                assert (target_ipg in (64, 384) or (fragmented and target_ipg == 256)
                         or (policy_suite and target_ipg in (80, 512))
                         or (target_ipg == 512 and mode in ('qemu-device-roundtrip','qemu-device-ranges')))
                 assert not keep_ipg or (policy_suite and target_ipg == 512)
@@ -497,10 +497,10 @@ def verify_result(image, expected, ipg, contents):
     print(f'IPG={ipg}: full image, e2fsck, free inode count, data and hard links OK',flush=True)
 
 
-def verify_filesystem(path, ipg, contents, *, grown=False):
+def verify_filesystem(path, ipg, contents, *, grown=False, extra=0):
     assert b'Pass 5:' in run('e2fsck','-fn',path)
     info = run('dumpe2fs','-h',path,text=True)
-    groups, blocks, used = (72, 72*1024, 513) if grown else (8, V, 512)
+    groups, blocks, used = (72, 72*1024, 513) if grown else (8, V, 512+extra)
     for key, value in [('Block count',blocks), ('Blocks per group',1024), ('Inodes per group',ipg),
                        ('Inode count',ipg*groups), ('Free inodes',ipg*groups-used)]:
         assert re.search(rf'^{key}:\s+{value}$',info,re.M),(key,value)
@@ -942,7 +942,7 @@ def faults(kernel, source, contents, ready, areas, op):
         disk.write_bytes(start)
         step_two = [areas[k][0]+seq%2 for k in ('A','B')]
         dev = Disk(disk,blocks,erase=streams)
-        barriers = [('erase-flush',sorted(streams[i:i+256])) for i in range(0,len(streams),256)]
+        barriers = [('erase-flush', sorted(group)) for group in fixture['erase_batches'](streams)]
         with dev.connect() as addr:
             advanced = boot(kernel,disk,op,'resume',backend=addr,cut=len(barriers)+2,
                             check=b'copies=1 selected=0 missing=0 ')
@@ -1346,16 +1346,28 @@ def main():
         disk.write_bytes(initial)
     else:
         disk = make_disk(initial)
-    saved = boot(kernel,disk,op,'plan',len(areas['D0'])+3)
+    length = len(areas['D0'])
+    plan_batches = (length+255)//256
+    saved = boot(kernel,disk,op,'plan',plan_batches+3)
     header = block(saved,a)
     assert header == block(saved,b) == fixture['seal'](header)
     assert unpack_from('<IIQQ',header,16) == (1,0,2,1)
     assert all(block(saved,n) == block(original,n) for n in fixture['occupied'](source))
     mark = b'planning resumed=1 projected=false direct=true'
     if direct:
+        # Cut D0 before its first barrier, then restart from the same S
+        # checkpoint. Only the first issued page can have reached raw disk.
+        first = areas['D0'][0]
+        readback = f'pre-sync readback block={first} ok'.encode()
+        before = boot(kernel,disk,op,'plan',1,'before',check=(mark,readback))
+        assert before in (saved, experiment(saved,'plan 1'))
+        after = boot(kernel,disk,op,'plan',1,check=mark)
+        assert after == experiment(saved,f'plan {min(length,256)}')
+        assert block(after,a) == block(after,b) == header
+        del before, after
+        print('PLANNING: D0 before/after its first flush, S still authoritative OK',flush=True)
         # One durable S+D0 slot. Repair its peer before the first D1 write.
-        length = len(areas['D0'])
-        one = boot(kernel,disk,op,'plan',length+2,check=mark)
+        one = boot(kernel,disk,op,'plan',plan_batches+2,check=mark)
         assert one == experiment(saved,f'plan {length+2}')
         assert block(one,a+1)==block(ready,a+1) and block(one,b+1)==block(saved,b+1)
         # An I/O failure is not evidence of a damaged checkpoint. The
@@ -1374,7 +1386,7 @@ def main():
         print('PLANNING: read EIO on S and D0, zero writes with a missing slot OK',flush=True)
         mark = b'planning resumed=2 projected=false direct=true'
         cut = boot(kernel,disk,op,'plan',2,check=mark+b' repaired=1')
-        assert cut == experiment(one,'plan 2')
+        assert cut == experiment(one,f'plan {1+min(length,256)}')
         assert block(cut,b+1)==block(ready,b+1)
         del one,cut
     del saved
@@ -1456,7 +1468,8 @@ def main():
     if direct:
         # Kill the guest after the first step-two publication. The next boot
         # must repair the missing peer before erasing either map.
-        single = boot(kernel,disk,op,'resume',(n+255)//256+1)
+        barriers = sum(1 for _ in fixture['erase_batches'](range(n)))
+        single = boot(kernel,disk,op,'resume',barriers+1)
         assert single == experiment(partial,f'finish {n+1}')
         seq = batches+8
         pair = [x+seq%2 for x in (a,b)]

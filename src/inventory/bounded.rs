@@ -283,6 +283,59 @@ pub(crate) struct Observe<'a> {
     pub phases: Option<&'static Phases>,
 }
 
+pub(crate) struct Census {
+    pub root: [u8; 32],
+    #[cfg(e4gr_v6)]
+    pub counts: WindowCounts,
+}
+
+// Count claims before shared xattrs are coalesced by the physical walk.
+#[cfg(e4gr_v6)]
+pub(crate) struct WindowCounts {
+    pub owners: usize,
+    pub targets: usize,
+    pub dirs: usize,
+}
+
+#[cfg(e4gr_v6)]
+pub(crate) struct Windows {
+    pub capacity: usize,
+    pub owner_passes: usize,
+    pub link_passes: usize,
+}
+
+#[cfg(e4gr_v6)]
+impl WindowCounts {
+    pub fn forecast(&self, limit: usize) -> Result<Windows> {
+        let capacity = Window::first(super::estimate::owner_budget(limit))?.limit;
+        // Cache::new shrinks a partially filled first window before sizing links.
+        let occupied = self.owners.min(capacity) * size_of::<Claim>();
+        let links = links::Layout::new(self.targets, self.dirs, limit - occupied)?;
+        Ok(Windows {
+            capacity,
+            owner_passes: self.owners.div_ceil(capacity),
+            link_passes: self.targets.div_ceil(links.width),
+        })
+    }
+
+    pub fn minimum_bytes() -> u128 {
+        Self {
+            owners: 1,
+            targets: 1,
+            dirs: 1,
+        }
+        .single_pass_bytes()
+    }
+
+    pub fn single_pass_bytes(&self) -> u128 {
+        let owners = self.owners as u128 * size_of::<Claim>() as u128;
+        let links = self.targets as u128 * size_of::<links::Target>() as u128
+            + self.dirs as u128 * size_of::<links::Directory>() as u128;
+        // Half must fit all claims. Links may reuse any unused capacity.
+        owners + owners.max(links)
+    }
+}
+
 pub(crate) fn actual(
     (fs, scan): (&mut Fs, &mut Fs),
     h: &Header,
@@ -291,7 +344,7 @@ pub(crate) fn actual(
     verify: manifest::Verify,
     seed: [u8; 16],
     read: impl FnMut(u64, &mut [u8], &mut [Option<manifest::BlockDigest>]) -> Result<()>,
-) -> Result<[u8; 32]> {
+) -> Result<Census> {
     #[cfg(not(test))]
     let bytes = limit.min(super::estimate::owner_budget(limit));
     #[cfg(test)]
@@ -436,7 +489,49 @@ pub(crate) fn actual(
         u8::from(preloaded),
         targets.div_ceil(layout.width)
     );
-    Ok(report.root)
+    Ok(Census {
+        root: report.root,
+        #[cfg(e4gr_v6)]
+        counts: WindowCounts {
+            owners: total,
+            targets,
+            dirs: inventory.dirs as usize,
+        },
+    })
+}
+
+#[test]
+#[cfg(e4gr_v6)]
+fn recovery_forecast_matches_owner_refills_and_link_windows() -> Result<()> {
+    let counts = WindowCounts {
+        owners: 17,
+        targets: 100,
+        dirs: 10,
+    };
+    // Optimistically giving all spare memory back to links must still
+    // account for the directory entries alongside their target records.
+    assert_eq!(counts.single_pass_bytes(), 17 * 24 + 100 * 8 + 10 * 16);
+    assert_eq!(WindowCounts::minimum_bytes(), 48);
+    assert!(counts.forecast(47).is_err());
+    for limit in [48, 144, 816, 1367, 1368] {
+        let predicted = counts.forecast(limit)?;
+        let scan = |mut w: Window| {
+            for n in (0..17).rev() {
+                w.push(Span::new(n, 1, Kind::File, 12))?;
+            }
+            Ok(w)
+        };
+        let mut cache = Cache::new(scan(Window::first(limit / 2)?)?, scan)?;
+        for i in 0..17 {
+            assert_eq!(cache.get(Filter::All, i)?.start, i as u64);
+        }
+        assert_eq!(predicted.owner_passes, cache.scans + 1);
+        let width =
+            links::Layout::new(100, 10, limit - cache.rows.capacity() * size_of::<Claim>())?.width;
+        assert_eq!(predicted.link_passes, 100usize.div_ceil(width));
+        assert_eq!(predicted.link_passes == 1, limit >= 1368);
+    }
+    Ok(())
 }
 
 #[test]
@@ -600,10 +695,10 @@ fn file_profile() {
         },
     );
     match result {
-        Ok(root) => {
+        Ok(census) => {
             println!("owner_direct_bytes={direct}");
             print!("owner_root=");
-            for b in root {
+            for b in census.root {
                 print!("{b:02x}");
             }
             println!();

@@ -43,25 +43,67 @@ def commands():
         print('set_inode_field', name, 'links_count 2')
 
 
-def check(source, *, extra_file=None):
+def check_moves(before, after, moves):
+    """Compare every directory entry with an old -> new inode map."""
+    assert before and before.keys() == after.keys(), 'different directory entries'
+    assert moves.keys() <= set(before.values()), 'unknown source inode'
+    assert all(old != new and new > 0 for old, new in moves.items()), 'invalid move'
+    assert len(set(before.values())) == len(set(after.values())), 'merged inodes'
+    counts = dict(names=0, dot=0, dotdot=0)
+    for path, old in before.items():
+        assert after[path] == moves.get(old, old), path
+        if after[path] != old:
+            name = path.rsplit('/', 1)[1]
+            counts[{'.': 'dot', '..': 'dotdot'}.get(name, 'names')] += 1
+    return counts
+
+
+def selftest():
+    before = {'/a': 11, '/a/.': 11, '/a/..': 2, '/a/b': 12, '/a/b/..': 11,
+              '/a/file': 13, '/link': 13}
+    after = {'/a': 12, '/a/.': 12, '/a/..': 2, '/a/b': 11, '/a/b/..': 12,
+             '/a/file': 14, '/link': 14}
+    moves = {11: 12, 12: 11, 13: 14}
+    assert check_moves(before, before, {}) == dict(names=0, dot=0, dotdot=0)
+    assert check_moves(before, after, moves) == dict(names=4, dot=1, dotdot=1)
+    for path in after:
+        wrong = before[path] if before[path] != after[path] else 11
+        try:
+            check_moves(before, {**after, path: wrong}, moves)
+        except AssertionError:
+            continue
+        raise AssertionError(f'missed incorrect inode for {path}')
+
+
+def check(source, *, extra_file=None, all_references=False):
     def read(*cmds):
         result = sp.run(['debugfs', '-f', '-', source], input='\n'.join(cmds)+'\n',
                         capture_output=True, text=True, check=True)
         assert result.stderr.splitlines()[1:] == [], result.stderr[:500]
         return result.stdout
 
-    listing = read(*(f'ls -p {d}' for d in ['/', *DIRS]))
+    directories = ['/', '/lost+found', *DIRS]
+    listing = read(*(f'ls -p {d}' for d in directories))
     entries = {}
+    refs = {}
     for line in listing.splitlines():
         if line.startswith('debugfs: ls -p '):
             parent = line.split()[-1].rstrip('/')
         elif line:
             _, inode, mode, _, _, name, size, _ = line.split('/')
-            if name in ('.', '..') or not int(inode):
+            if not int(inode):
                 continue
             path = f'{parent}/{name}'
-            assert path not in entries, path
+            assert path not in refs, path
+            refs[path] = int(inode)
+            if name in ('.', '..'):
+                continue
             entries[path] = (int(inode), int(mode, 8) >> 12, int(size or 0))
+    for directory in directories:
+        base = directory.rstrip('/')
+        parent = base.rsplit('/', 1)[0]
+        assert refs[base+'/.'] == (refs[base] if base else 2), base+'/.'
+        assert refs[base+'/..'] == (refs[parent] if parent else 2), base+'/..'
     expected = set(DIRS) | {'/lost+found'} | FILES.keys() | LINKS.keys()
     if extra_file is not None:
         name, length = extra_file
@@ -90,15 +132,19 @@ def check(source, *, extra_file=None):
             digest.update(name.encode()+b'\0'+sha256(actual).digest())
     print(f'tree_ok dirs={len(DIRS)} files={len(FILES)} aliases={len(LINKS)} '
           f'bytes={sum(FILES.values())} digest={digest.hexdigest()}')
+    if all_references:
+        return refs
     return {name: entries[name][0] for name in [*DIRS, *FILES]}
 
 
 if __name__ == '__main__':
     if not __debug__:
         raise SystemExit('requires Python assertions')
-    if sys.argv[1:] == ['commands']:
+    if sys.argv[1:] == ['--selftest']:
+        selftest()
+    elif sys.argv[1:] == ['commands']:
         commands()
     elif len(sys.argv) == 3 and sys.argv[1] == 'check':
         check(sys.argv[2])
     else:
-        raise SystemExit('usage: populated.py commands | check SOURCE')
+        raise SystemExit('usage: populated.py --selftest | commands | check SOURCE')

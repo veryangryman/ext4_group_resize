@@ -105,9 +105,11 @@ def direction(disk, start, source, used, fixture, invoke, plan, verify, contents
     sparse = [g & undo for g in groups]
     empty = [i for i, g in enumerate(sparse) if not g]
     if previous is not None:
-        assert free and empty
-    if empty:
-        progress = empty[-1]+1
+        # At width 64 each batch can include at least one occupied page.
+        # Interrupt after skipping free rows, even in a mixed batch.
+        skipped = [i for i, g in enumerate(groups) if g - undo]
+        assert free and skipped
+        progress = (empty or skipped)[-1]+1
         barriers = pair(generation+1)
         for i, group in enumerate(sparse[:progress]):
             if group:

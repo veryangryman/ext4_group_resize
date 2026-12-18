@@ -59,6 +59,7 @@ fn copy(
     dest: usize,
 ) -> Result<(Hash, [Hash; 2])> {
     let (index, length) = h.staged()?.sizes();
+    let mut batch = block_io::PlanBatch::new(length)?;
     let mut sum = Sha256::new()?;
     let mut prefix = Sha256::new()?;
     let mut page = [0; BS];
@@ -81,9 +82,9 @@ fn copy(
         if i == 0 {
             roots = [get(&page, 104), get(&page, 136)];
         }
-        io.store(streams.addr(dest, i)? as u64, &page)?;
-        meter::advance(1)?;
+        batch.push(io, streams.addr(dest, i)?, &page)?;
     }
+    batch.finish()?;
     require(sum.finish()? == hash, "staged plan changed")?;
     Ok((prefix.finish()?, roots))
 }
@@ -119,6 +120,8 @@ pub(in crate::journal::v5) fn advance(
     let Restart::Copy(streams, hash) = restart else {
         return Err("projection required".into());
     };
+    #[cfg(test)]
+    crate::journal::v5::compare::mark();
     let repaired = restore_pair(&mut file, found)?;
     if owned.is_none() {
         println!(
@@ -152,6 +155,8 @@ pub(in crate::journal::v5) fn advance(
     (ready.root, ready.manifests) = copy(&mut file, &current, &streams, hash, 1)?;
     drop(streams);
     validate_next(&current, &ready)?;
+    #[cfg(test)]
+    crate::journal::v5::compare::mark();
     file.stable(|| {
         let proof = file.preflight(&ready, Check::Recovery(None))?;
         require(proof.intact_plan(&ready), "degraded at PREPARED")?;
@@ -195,6 +200,10 @@ fn project(
     let store = merge::Store::Live(file, input.clone());
     let (store, result) = merge::execute(store, &mut current, runs, book, || {
         crate::inventory::external::scratch::direct(arena, r.pages, r.run_limit, || {
+            #[cfg(test)]
+            if crate::journal::v5::compare::feed()? {
+                return Ok(crate::sample::Projection::default());
+            }
             placement.project(|opts| input.analyze(opts), initial.ipg[1], r)
         })
     });

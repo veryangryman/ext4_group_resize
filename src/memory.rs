@@ -7,12 +7,12 @@ pub(crate) struct Memory {
     pub bytes: usize,
 }
 
-#[cfg(feature = "converter")]
+#[cfg(any(test, feature = "converter"))]
 thread_local! {
     static TARGET: std::cell::Cell<Option<Memory>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(feature = "converter")]
+#[cfg(any(test, feature = "converter"))]
 pub(crate) fn with_target<T>(target: Option<Memory>, run: impl FnOnce() -> Result<T>) -> Result<T> {
     let old = TARGET.replace(target);
     let result = run();
@@ -44,7 +44,7 @@ impl Memory {
     }
 
     pub fn automatic() -> Result<Self> {
-        #[cfg(feature = "converter")]
+        #[cfg(any(test, feature = "converter"))]
         if let Some(target) = TARGET.get() {
             return Ok(target);
         }

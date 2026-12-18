@@ -28,7 +28,8 @@ class CleanupDisk(faults['ReplayDisk']):
         return super().process(file, cmd, offset, size, data)
 
 
-def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, contents, *, scenario):
+def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, contents, *,
+             scenario, target_ipg):
     forward = scenario.startswith('cli-commit-')
     phase, action = (6, 'resume') if forward else (7, 'rollback')
 
@@ -37,7 +38,7 @@ def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, c
 
     op, areas = invoke('prepare', phase=2, replay=True, completed_checks=1, check=b'paused PREPARED')
     slots, groups, redo, undo = faults['decode_plan'](
-        source, fs(disk.read_bytes()), used, areas, fixture, plan, 64)
+        source, fs(disk.read_bytes()), used, areas, fixture, plan, target_ipg)
     assert set(redo) == undo
     targets = redo if forward else {}
 
@@ -48,13 +49,15 @@ def exercise(disk, start, source, used, fixture, invoke, inject, plan, verify, c
     verified = run('apply', phase=4, targets=redo, writes=undo, completed_checks=1,
                    check=b'paused VERIFIED')
     layout = cleanup_schedule(fs(verified), fixture, slots, areas)
+    if scenario.endswith('-streams'):
+        assert len(layout[4][1]) > 256
     verb = 'commit' if forward else 'rollback'
     writes = set() if forward else undo
     done = f'cleaned phase={phase}'.encode()
     clean = run(verb, targets=targets, writes=writes, completed_checks=2 if forward else 3, check=done)
     path = Path('control.img')
     path.write_bytes(fs(clean))
-    verify(path, 64 if forward else 512, contents)
+    verify(path, target_ipg if forward else 512, contents)
     assert fs(clean)[1128:1144] == source[1128:1144]
 
     # Undo first publishes ROLLBACK, then one generation per batch.

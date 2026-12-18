@@ -3,6 +3,7 @@
 //! independent walk of physical claims. This mode never opens an index.
 mod growth;
 mod sizing;
+mod tables;
 use super::*;
 use crate::geometry::{Candidate, check_ipg};
 use crate::{ffi::Fs, image::Header, inventory::Inventory};
@@ -117,6 +118,13 @@ fn bit_runs(raw: &[u8], base: u64, mut emit: impl FnMut(Area) -> Result<()>) -> 
 struct Scan {
     skipped: u64,
     ordered_tables: bool,
+}
+
+// Only placement failures may trigger the more expensive table survey.
+// A bad bitmap, inconsistent accounting or I/O failure is always fatal.
+enum Packing {
+    Ready(Layout),
+    Short(String),
 }
 
 fn free_ranges(
@@ -277,10 +285,43 @@ pub(crate) fn select(
     let kept = available.len();
     // Auto needs owner counts before packing. Check the entire retained
     // pool once; Layout::verify later proves the result is a subset.
+    let source = growth::Source {
+        free: &available,
+        excluded: &excluded,
+        slots,
+        scan,
+        memory,
+    };
+    let pack = |fs: &mut Fs, copy: u64, scratch: u64| -> Result<Packing> {
+        if copy > h.blocks || scratch > h.blocks || copy == 0 || scratch < 2 {
+            return Ok(Packing::Short(format!(
+                "invalid bootstrap capacities: copy_blocks={copy} scratch_blocks={scratch}"
+            )));
+        }
+        let layout = match Layout::build(&available, [copy, copy, scratch]) {
+            Ok(layout) => layout,
+            Err((reason, _)) => {
+                return Ok(Packing::Short(format!(
+                    "bootstrap {reason}: gaps={gaps} kept_gaps={kept} skipped_uninit_blocks={skipped} copy_blocks={copy} scratch_blocks={scratch} map_memory_mib={} candidate_blocks={}",
+                    memory >> 20,
+                    blocks(&available)
+                )));
+            }
+        };
+        if let Request::Auto { ipg, .. } = request
+            && ipg > h.ipg
+        {
+            return source.check(fs, h, ipg, layout);
+        }
+        Ok(Packing::Ready(layout))
+    };
     let mut audit = None;
     let mut bound = None;
-    let (copy, scratch) = match request {
-        Request::Manual(d, s) => (d, s),
+    let layout = match request {
+        Request::Manual(d, s) => match pack(&mut fs, d, s)? {
+            Packing::Ready(layout) => layout,
+            Packing::Short(reason) => return Err(reason),
+        },
         Request::Auto {
             ipg,
             full,
@@ -295,41 +336,33 @@ pub(crate) fn select(
             // One gap can be split between D0, D1 and S. There are also
             // two slots, both maps and R. Each cut adds at most one gap.
             let cuts = kept + 2 + 5 + excluded.len();
-            let estimate =
+            let mut estimate =
                 sizing::Bound::new(h, &c, full, &counts, &scan, cuts, (memory, run_limit))?;
-            let sizes = (estimate.copy, estimate.scratch);
+            let layout = match pack(&mut fs, estimate.copy, estimate.scratch)? {
+                Packing::Ready(layout) => layout,
+                Packing::Short(first) => {
+                    // Two header pairs and any net table growth must
+                    // fit alongside the body even with perfect packing.
+                    let growth = u64::from(h.groups) * u64::from(ipg.saturating_sub(h.ipg) / 16);
+                    let budget = h.free_blocks.saturating_sub(blocks(&excluded) + 4 + growth);
+                    let room = blocks(&available).min(budget);
+                    if !estimate.refine(file, &mut fs, h, &c, scan.used, room)? {
+                        return Err(first);
+                    }
+                    match pack(&mut fs, estimate.copy, estimate.scratch)? {
+                        Packing::Ready(layout) => layout,
+                        Packing::Short(last) => {
+                            return Err(format!("{first}; after table scan: {last}"));
+                        }
+                    }
+                }
+            };
             bound = Some(estimate);
             audit = Some((control, counts.claims));
-            sizes
+            layout
         }
     };
-    if copy > h.blocks || scratch > h.blocks || copy == 0 || scratch < 2 {
-        return Err(format!(
-            "invalid bootstrap capacities: copy_blocks={copy} scratch_blocks={scratch}"
-        ));
-    }
-    let (layout, total) = {
-        let mut layout = Layout::build(&available, [copy, copy, scratch]).map_err(|(reason, _)| {
-            format!(
-                "bootstrap {reason}: gaps={gaps} kept_gaps={kept} skipped_uninit_blocks={skipped} copy_blocks={copy} scratch_blocks={scratch} map_memory_mib={} candidate_blocks={}",
-                memory >> 20, blocks(&available)
-            )
-        })?;
-        if let Request::Auto { ipg, .. } = request
-            && ipg > h.ipg
-        {
-            let source = growth::Source {
-                free: &available,
-                excluded: &excluded,
-                slots,
-                scan,
-                memory,
-            };
-            source.check(&mut fs, h, ipg, &mut layout)?;
-        }
-        let total = layout.verify(&available)?;
-        (layout, total)
-    };
+    let total = layout.verify(&available)?;
     drop(available);
     // Recheck the finished layout independently of the candidate sweep.
     // A probe may straddle a bitmap boundary or an excluded region.

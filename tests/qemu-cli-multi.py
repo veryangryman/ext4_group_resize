@@ -299,7 +299,9 @@ def trial(disk, start, source, used, fixture, invoke, with_backend, plan, fragme
         batches = groups if forward else [group & undo for group in groups]
         # Stop at a real boundary with changed targets on both sides.
         # An empty undo batch publishes progress without a data FLUSH.
-        k = next(i for i in range(2, len(batches)-1) if batches[i] and
+        # On this tightly sized journal all ordinary rows can fit in
+        # one batch. The separate superblock then remains to be replayed.
+        k = next(i for i in range(1, len(batches)) if batches[i] and
                  any(redo[n] != block(source, n) for group in batches[:i] for n in group
                      if verb != 'switch' or n in undo))
         done, pending = set.union(*batches[:k]), set.union(*batches[k:])

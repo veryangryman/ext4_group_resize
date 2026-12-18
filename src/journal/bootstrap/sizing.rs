@@ -6,8 +6,13 @@ use crate::{
     geometry::{Candidate, MAX},
     inventory::{
         Census,
-        external::{FAN_IN, MAX_SORT_RECORD, PAGE_DATA, SORT_RESERVE},
-        mapping::WALK_RECORD,
+        external::{
+            FAN_IN, MAX_SORT_RECORD, PAGE_DATA, REFERENCE_RECORD, SORT_RESERVE, SPAN_RECORD,
+        },
+        mapping::{
+            BODY_RECORD, WALK_RECORD,
+            projection::{EDIT_RECORD, PAIR_RECORD, RANGE_RECORD},
+        },
     },
     scan::Summary,
 };
@@ -19,10 +24,10 @@ pub(super) struct Bound {
     full: bool,
     directory_blocks: u64,
     references: u64,
-    refs_bound: u64,
     work: Work,
     merge: Merges,
     temporary: u64,
+    refined: Option<(u64, tables::Survey)>,
 }
 
 // A live entry has at least 8 header bytes and a nonempty name, rounded
@@ -35,14 +40,9 @@ fn reference_bound(counts: &Census) -> Result<u64> {
     if counts.references > physical {
         return Err("directory links exceed physical capacity".into());
     }
-    // Preserve the original packing and checkpoint schedule for volumes
-    // already admitted by v5. Beyond it, enforce the tighter census during
-    // the real reference sort, before a single excess record can enter it.
-    Ok(if physical * 3 > LEGACY_ROW_MAX {
-        counts.references
-    } else {
-        physical
-    })
+    // The external inventory debits the link census before pushing each
+    // reference and rejects any remainder at the end of the walk.
+    Ok(counts.references)
 }
 
 // Sorts run sequentially. The first-fit checkpoint allocator needs at
@@ -143,16 +143,17 @@ impl Bound {
         let walk_width = (buffer / WALK_RECORD).min(run_limit) as u64;
         merge.charge(2 * refs, walk_width, WALK_RECORD, 1)?;
         merge.charge(hits, walk_width, WALK_RECORD, plans)?;
-        for (count, copies) in [
-            (counts.claims, 1),
-            (refs, 1),
-            (counts.bodies, 1),
-            (used, moving),
-            (refs, moving),
-            (work.writes, plans),
-        ] {
-            merge.charge(count, width, MAX_SORT_RECORD, copies)?;
-        }
+        // Run width bounds native rows in RAM. On disk both the working
+        // files and saved levels pack whole encoded rows, with different
+        // page payloads. Only the saved levels persist across alternatives.
+        let sorts = [
+            (counts.claims, SPAN_RECORD, 1),
+            (refs, REFERENCE_RECORD, 1),
+            (counts.bodies, BODY_RECORD, 1),
+            (used, PAIR_RECORD, moving),
+            (refs, EDIT_RECORD, moving),
+            (work.writes, RANGE_RECORD, plans),
+        ];
 
         // One live set of planning files. Add both sides of each sort
         // even when those files never coexist. Alternatives share this
@@ -169,12 +170,11 @@ impl Bound {
             + pages(used, 4) + pages(nodes(c.limit), 69) // destinations, inverse
             + 2 * pages(counts.directory_blocks, 4); // stat baseline and alternative
         temporary += 2 * pages(hits, WALK_RECORD as u64);
-        for count in [counts.claims, refs, counts.bodies, work.writes] {
-            temporary += 2 * pages(count, MAX_SORT_RECORD as u64);
-        }
-        if moves > 0 {
-            temporary +=
-                2 * (pages(used, MAX_SORT_RECORD as u64) + pages(refs, MAX_SORT_RECORD as u64));
+        for (count, bytes, copies) in sorts {
+            if copies > 0 {
+                merge.charge(count, width, bytes, copies)?;
+                temporary += 2 * pages(count, bytes as u64);
+            }
         }
         if temporary > MAX {
             return Err("bootstrap working page bound exceeds format".into());
@@ -185,12 +185,50 @@ impl Bound {
             ipg: c.p,
             full,
             directory_blocks: counts.directory_blocks,
-            references: counts.references,
-            refs_bound: refs,
+            references: refs,
             work,
             merge,
             temporary,
+            refined: None,
         })
+    }
+
+    pub(super) fn refine(
+        &mut self,
+        file: &File,
+        fs: &mut Fs,
+        h: &Header,
+        c: &Candidate,
+        used: u64,
+        available: u64,
+    ) -> Result<bool> {
+        let overlap = u64::from(h.groups) * u64::from(h.ipg.min(c.p) / 16);
+        // Best possible outcome of this survey: densely packed live
+        // records and no stale pages. The pool already excludes the slots.
+        let minimum = used.div_ceil(16)
+            + if self.full {
+                used
+            } else {
+                (used - c.above).div_ceil(16) + c.above
+            };
+        if minimum >= overlap {
+            return Ok(false);
+        }
+        let best = self.copy - (overlap - minimum);
+        if 2 * best + 2 + best.max(self.temporary) + self.merge.saved + 3 > available {
+            return Ok(false);
+        }
+        let Some(survey) = tables::Survey::scan(file, fs, h, c, self.full, used, overlap)? else {
+            return Ok(false);
+        };
+        // Fresh blocks still require initialization, so neither the redo
+        // bound nor the sort and merge limits change.
+        let saved = overlap - survey.undo(c, self.full, used);
+        self.refined = Some((self.copy, survey));
+        self.work.undo -= saved;
+        self.copy = self.work.size().1;
+        self.scratch = 2 + self.copy.max(self.temporary) + self.merge.saved;
+        Ok(true)
     }
 
     #[cfg(any(test, feature = "converter"))]
@@ -209,12 +247,18 @@ impl Bound {
         } else {
             LEGACY_ROW_MAX
         };
-        writeln!(out, "bootstrap_bound=write_set ipg={} policy={} write_blocks={} undo_blocks={} pairs={} sort_pages={} merge_points={} saved_pages={} copy_blocks={} scratch_blocks={} directory_blocks={} walk_rows_bound={} row_limit={row_limit} expected_refs={} refs_bound={} merge_count_bits={} page_limit={MAX}",
+        write!(out, "bootstrap_bound=write_set ipg={} policy={} write_blocks={} undo_blocks={} pairs={} sort_pages={} merge_points={} saved_pages={} copy_blocks={} scratch_blocks={} directory_blocks={} walk_rows_bound={} row_limit={row_limit} expected_refs={} refs_bound={} merge_count_bits={} page_limit={MAX}",
             self.ipg, if self.full {"full"} else {"hybrid"}, self.work.writes, self.work.undo,
             self.work.moves, self.temporary, self.merge.points, self.merge.saved, self.copy, self.scratch,
-            self.directory_blocks, 3 * self.refs_bound, self.references, self.refs_bound,
+            self.directory_blocks, 3 * self.references, self.references, self.references,
             if self.merge.wide {64} else {32})
-            .map_err(crate::output::error)
+            .map_err(crate::output::error)?;
+        if let Some((initial, survey)) = &self.refined {
+            write!(out, " initial_copy_blocks={initial} table_live_blocks={} table_retained_blocks={} table_read_blocks={} table_stale_blocks={}",
+                survey.live, survey.retained, survey.read, survey.stale)
+                .map_err(crate::output::error)?;
+        }
+        writeln!(out).map_err(crate::output::error)
     }
 }
 
@@ -223,13 +267,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn directory_walk_switches_to_checked_census_at_old_limit() {
+    fn directory_walk_uses_checked_census_on_both_sides_of_old_limit() {
         let mut c = Census {
             directory_blocks: 4_198_404,
             references: 167_651_696,
             ..Default::default()
         };
-        assert_eq!(3 * reference_bound(&c).unwrap(), 4_294_967_292);
+        assert_eq!(reference_bound(&c).unwrap(), c.references);
         c.directory_blocks += 1;
         assert_eq!(reference_bound(&c).unwrap(), c.references);
         c.references = c.directory_blocks * REFS_PER_BLOCK;
@@ -281,11 +325,93 @@ mod tests {
                     };
                     let b = Bound::new(&h, &c, full, &counts, &scan, 100, (64 << 20, usize::MAX))
                         .unwrap();
-                    assert_eq!(b.refs_bound, references);
+                    assert_eq!(b.references, references);
                     assert_eq!(b.merge.wide, references * 3 > MAX);
                     assert!(b.copy * 2 + b.scratch < h.free_blocks);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mounted_archive_reservation_scenarios() {
+        // Geometry and occupancy from the December 16 mounted sample.
+        // Free blocks are unknown and not an input to Bound::new.
+        let h = Header {
+            blocks: 68_719_443_968,
+            groups: 2_097_151,
+            ipg: 2048,
+            bpg: 32768,
+            free_inodes: 4_123_853_597,
+            free_blocks: 0,
+            flags: [0x2c, 0x2d2, 0x46b],
+            first_meta: 15368,
+            flex: 16,
+            orphan: 0,
+            lpf: 0,
+            uuid: [0; 16],
+            creator_os: 0,
+            csum_seed: 0,
+            stable: false,
+        };
+        let scan = Summary {
+            used: 171_120_237,
+            high: 0,
+            pin: 10,
+            reason: "test",
+            uninit: 0,
+            histogram: vec![],
+            range_bytes: 0,
+        };
+        let mut c = Candidate::new(896, h.groups, h.groups.into());
+        c.above = 55_667_276;
+        let memory = 64 << 20;
+        let cuts = super::super::interval_limit(memory) + 7;
+        // Ignore directory blocks, external tree nodes and all other
+        // sort inputs except the known inode count and target writes.
+        // This deliberately incomplete census gives a floor, not a layout.
+        let fixed = 2 * u64::from(h.groups) + 31 + 29 * 15368 + 3 * (32768 - 15368) - 1;
+        // Directory blocks, D, T and Z. Crossing the old physical row
+        // limit by one block must no longer change the sort inventory.
+        for (directory_blocks, copy, pages, saved) in [
+            (0, 247_029_105, 6_602_276, 5_233_500),
+            (2_000_000, 251_173_671, 19_933_660, 32_515_632),
+            (4_198_404, 255_618_270, 19_966_049, 32_573_736),
+            (4_198_405, 255_618_272, 19_966_049, 32_573_736),
+            (5_000_000, 257_238_888, 19_977_856, 32_594_928),
+            (20_000_000, 287_564_975, 20_198_834, 32_991_402),
+        ] {
+            let counts = if directory_blocks == 0 {
+                Census {
+                    fixed,
+                    ..Default::default()
+                }
+            } else {
+                // Hypothetical inventory. Only the directory length varies.
+                Census {
+                    fixed,
+                    directory_blocks,
+                    claims: 190_000_000,
+                    references: 180_000_000,
+                    extent_nodes: 50_000,
+                    bodies: 180_000_000,
+                }
+            };
+            let b = Bound::new(
+                &h,
+                &c,
+                false,
+                &counts,
+                &scan,
+                cuts,
+                (memory, u32::MAX as usize),
+            )
+            .unwrap();
+            assert_eq!((b.copy, b.temporary, b.merge.saved), (copy, pages, saved));
+            assert_eq!(b.scratch, 2 + copy.max(pages) + saved);
+            let mut report = Vec::new();
+            b.report(&mut report).unwrap();
+            print!("{}", String::from_utf8(report).unwrap());
         }
     }
 
@@ -314,6 +440,27 @@ mod tests {
     }
 
     #[test]
+    fn encoded_records_use_distinct_working_and_saved_page_payloads() {
+        for (bytes, working, saved) in [
+            (SPAN_RECORD, 170, 170),
+            (REFERENCE_RECORD, 204, 204),
+            (BODY_RECORD, 255, 256),
+            (PAIR_RECORD, 510, 512),
+            (EDIT_RECORD, 170, 170),
+            (RANGE_RECORD, 226, 227),
+            (WALK_RECORD, 255, 256),
+        ] {
+            assert_eq!(pages(working, bytes as u64), 1);
+            assert_eq!(pages(working + 1, bytes as u64), 2);
+            for (count, total) in [(saved, 6), (saved + 1, 12)] {
+                let mut m = Merges::default();
+                m.charge(count, 16, bytes, 3).unwrap();
+                assert_eq!(m.saved, total);
+            }
+        }
+    }
+
+    #[test]
     fn two_extents_cover_first_fit_with_fragmentation() {
         // Mixed stream lengths and pass counts. Vary the actual width
         // and omit streams in the realized sort schedule.
@@ -323,11 +470,10 @@ mod tests {
             for i in 0..4 {
                 let k = (pattern >> (i * 3)) & 7;
                 let n = (k + 1) * 257;
-                m.charge(n, 10, 32, 1).unwrap();
+                let bytes = [SPAN_RECORD, WALK_RECORD, RANGE_RECORD, PAIR_RECORD][i];
+                m.charge(n, 10, bytes, 1).unwrap();
                 if k != 0 {
-                    actual
-                        .include((n - k) as usize, 10 + i, [24, 16, 18, 32][i])
-                        .unwrap();
+                    actual.include((n - k) as usize, 10 + i, bytes).unwrap();
                 }
                 assert!(actual.points as u64 <= m.points && actual.saved as u64 <= m.saved);
             }

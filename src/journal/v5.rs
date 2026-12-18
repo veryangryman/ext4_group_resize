@@ -14,6 +14,8 @@ mod boundary;
 #[cfg(feature = "converter")]
 #[cfg_attr(all(e4gr_qemu, not(test)), path = "v5/guest_cli.rs")]
 pub(super) mod cli;
+#[cfg(test)]
+pub(super) mod compare;
 mod completion;
 mod discovery;
 mod executor;
@@ -28,6 +30,10 @@ mod parameters;
 mod plan;
 mod planning;
 mod provenance;
+#[cfg(e4gr_v6)]
+pub(super) use binding::hex;
+#[cfg(e4gr_v6)]
+pub(super) use provenance::writer;
 mod reader;
 mod repair;
 #[cfg(test)]

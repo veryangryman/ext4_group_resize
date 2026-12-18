@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """End-to-end conversion of a populated ext4 in live-inodes.sh's private tmpfs."""
-from array import array
+from functools import partial
 from collections import Counter
 import json
 import os
 from pathlib import Path
 import re
-from struct import unpack_from
+import runpy
 import subprocess as sp
 import sys
 
@@ -22,10 +22,9 @@ branches, endings = {
 }[sys.argv[1]]
 policy = sys.argv[2]
 assert policy in ('hybrid', 'full')
-groups = branches*32 + 16
+tree = runpy.run_path(str(Path(__file__).with_name('live-tree.py')))
+inspect = partial(tree['inspect'], branches)
 used = 11 + 16385*branches
-B = 4096
-zeros = bytes(B)
 
 if branches == 256:
     required = 24 if policy == 'hybrid' else 29
@@ -33,125 +32,6 @@ if branches == 256:
     available = int(re.search(r'MemAvailable:\s+(\d+)', Path('/proc/meminfo').read_text())[1])
     if min(fs.f_bavail * fs.f_frsize, available * 1024) < required * 2**30:
         sys.exit(f'xlarge {policy} requires {required} GiB free in tmpfs and MemAvailable')
-
-
-def inspect(ipg, original=None, restored=False, path=image):
-    # Read the tree from disk, independent of the converter and its inode map.
-    # All directories in our fixture except lost+found fit in one block.
-    sp.run(['e2fsck', '-fn', path], check=True)
-    layout = sp.check_output(['dumpe2fs', '-g', path], text=True)
-    tables = [int(line.split(':')[-1]) for line in layout.splitlines()
-              if line and line[0].isdigit()]
-    assert len(tables) == groups
-    moved = 0
-    seen = bytearray(groups*ipg+1)
-    addresses = array('Q')
-    names = [f'f{k:03}'.encode() for k in range(127)]
-    aliases, first = {}, {}
-    with path.open('rb', buffering=0) as f:
-        fd = f.fileno()
-        sb = os.pread(fd, 1024, 1024)
-        assert unpack_from('<I', sb, 40)[0] == ipg
-        assert unpack_from('<I', sb)[0] == groups*ipg
-        assert unpack_from('<I', sb, 16)[0] == groups*ipg-used
-
-        def inode(n, old, isdir, links):
-            nonlocal moved
-            assert 1 <= n <= groups*ipg and not seen[n], (n, old)
-            seen[n] = 1
-            moved += n != old
-            if original is None or restored:
-                assert n == old
-            group, idx = divmod(n-1, ipg)
-            raw = os.pread(fd, 256, tables[group]*B+idx*256)
-            assert unpack_from('<H', raw)[0] >> 12 == (4 if isdir else 8)
-            assert unpack_from('<H', raw, 26)[0] == links
-            assert unpack_from('<I', raw, 4)[0] == B and not unpack_from('<I', raw, 108)[0]
-            assert unpack_from('<I', raw, 32)[0] & 0x80000
-            assert unpack_from('<4H', raw, 40) == (0xf30a, 1, 4, 0)
-            logical, length, high, low = unpack_from('<IHHI', raw, 52)
-            assert logical == 0 and length == 1
-            block = (high << 32) + low
-            addresses.append(block)
-            if original is not None:
-                assert original[len(addresses)-1] == block, (old, n, block)
-            return os.pread(fd, B, block*B)
-
-        def directory(n, old, parent, links):
-            data = inode(n, old, True, links)
-            entries, offset = {}, 0
-            while offset < B:
-                child, size, length, kind = unpack_from('<IHBB', data, offset)
-                assert size % 4 == 0 and 8+length <= size <= B-offset
-                if child:
-                    name = data[offset+8:offset+8+length]
-                    assert name not in entries
-                    entries[name] = (child, kind)
-                offset += size
-            assert entries.pop(b'.') == (n, 2)
-            assert entries.pop(b'..') == (parent, 2)
-            return entries
-
-        def pop(entries, name, kind):
-            n, actual = entries.pop(name)
-            assert actual == kind
-            return n
-
-        root = directory(2, 2, 2, branches+3)
-        assert root.pop(b'lost+found') == (11, 2)
-        old = 12
-        for i in range(branches):
-            if i == branches//2:
-                old = groups*512+1
-            branch = f'b{i:03}'.encode()
-            parent = pop(root, branch, 2)
-            children = directory(parent, old, 2, 130)
-            old += 1
-            for j in range(128):
-                leaf = f'd{j:03}'.encode()
-                entries = directory(pop(children, leaf, 2), old, parent, 2)
-                old += 1
-                aliases[(i+branches//2) % branches, j] = pop(entries, b'alias', 1)
-                for k, name in enumerate(names):
-                    n = pop(entries, name, 1)
-                    if k == 0:
-                        first[i, j] = n
-                    data = inode(n, old, False, 2 if k == 0 else 1)
-                    expected = b'/'.join((branch, leaf, name)).ljust(B, b'\0') if k % 16 == 0 else zeros
-                    assert data == expected, (branch, leaf, name)
-                    old += 1
-                assert not entries
-            assert not children
-        assert not root and sum(seen) == used-10
-        assert aliases == first, 'alias targets'
-    print(f'checked ipg={ipg} used={used} moved={moved} files={branches*128*127} aliases={len(first)}')
-    return addresses, moved
-
-
-def controls(original):
-    # Both modifications leave a consistent ext4. The independent reader
-    # must reject them even though link counts, names and sizes still match.
-    copy = Path('control.img')
-    for error in [(b'b000', b'd000', b'f000'), 'alias targets']:
-        sp.run(['cp', '--sparse=always', image, copy], check=True)
-        if error == 'alias targets':
-            commands = ('unlink /b000/d000/alias\nunlink /b000/d001/alias\n'
-                        'link /b001/d001/f000 /b000/d000/alias\n'
-                        'link /b001/d000/f000 /b000/d001/alias\n')
-            sp.run(['debugfs', '-w', '-f', '-', copy], input=commands, text=True, check=True)
-        else:
-            # Depth-first order starts with root, branch, leaf and f000.
-            with copy.open('r+b') as f:
-                f.seek(original[3]*B)
-                f.write(b'X')
-        try:
-            inspect(2048, original, path=copy)
-        except AssertionError as exc:
-            assert exc.args == (error,), exc
-        else:
-            raise AssertionError(f'missed control {error}')
-        copy.unlink()
-    print('controls: data and alias swaps detected')
 
 
 def report_shares(scope, times):
@@ -283,16 +163,10 @@ def command(action, *args):
     return log, times, detail
 
 
-with image.open('xb') as f:
-    f.truncate(groups*32768*B)
-sp.run(['mkfs.ext4', '-q', '-b', '4096', '-I', '256', '-g', '32768',
-        '-G', '16', '-N', str(groups*2048), '-J', 'size=128',
-        '-O', 'meta_bg,^resize_inode,^orphan_file,^metadata_csum_seed',
-        '-E', 'lazy_itable_init=1,lazy_journal_init=1,nodiscard', image], check=True)
-sp.run(['/tmp/populate', str(branches), 'linked'], check=True)
+tree['create'](branches)
 original, _ = inspect(2048)
 if branches == 2:
-    controls(original)
+    tree['controls'](branches, original)
 for end in endings:
     log, prepare, detail = command('prepare', '--ipg', '512', '--inode-policy', policy,
                                    '--pause-before-commit')

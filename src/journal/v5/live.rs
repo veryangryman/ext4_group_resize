@@ -4,6 +4,9 @@ use super::*;
 use block_io::{BlockIo, FileBlocks};
 use std::{fs::File, io::Read, ops::Range};
 
+// Only new operations use this default. Restarts use the width sealed in J.
+const REPLAY_BATCH: usize = 64;
+
 // Callers already checked the entire grid on this descriptor.
 pub(super) fn select(
     file: &File,
@@ -262,11 +265,8 @@ pub(super) fn start_recipe(
     // Identity preserves table locations. Anchor is the existing default
     // when changing density. Bootstrap replaces the provisional page count.
     let strategy = usize::from(source != target);
-    let recipe = Recipe::pending_inputs(ipg, [strategy, usize::from(full), 8])?.configure_for(
-        [map_memory_mib, 1, u32::MAX as usize],
-        blocks,
-        excluded,
-    )?;
+    let recipe = Recipe::pending_inputs(ipg, [strategy, usize::from(full), REPLAY_BATCH])?
+        .configure_for([map_memory_mib, 1, u32::MAX as usize], blocks, excluded)?;
     if recipe.excluded.len() > parameters::LIVE_MAX_RANGES {
         return Err(format!(
             "too many exclusions (maximum {} after merging adjacent ranges)",

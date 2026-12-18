@@ -3,7 +3,7 @@
 //! here. A failed pass leaves the last merge checkpoint authoritative.
 use super::*;
 use crate::ffi::try_sha256;
-use block_io::{BlockIo, FileBlocks};
+use block_io::{BlockIo, FileBlocks, PlanBatch};
 use overlay::Overlay;
 use planning::STAGES;
 use stream::Pages;
@@ -58,19 +58,17 @@ fn directory(
 struct Run<'a> {
     file: &'a mut FileBlocks,
     streams: &'a Streams,
-    length: usize,
+    batch: PlanBatch,
     cursor: usize,
     hash: Sha256,
 }
 
 impl Run<'_> {
     fn emit(&mut self, page: &Block) -> Result<()> {
-        require(self.cursor < self.length, "excess staged block")?;
         let addr = self.streams.addr(2, STAGES + self.cursor)?;
-        self.file.store(addr as u64, page)?;
+        self.batch.push(self.file, addr, page)?;
         self.hash.update(page)?;
         self.cursor += 1;
-        meter::advance(1)?;
         Ok(())
     }
     fn payload(&mut self, p: &Patch) -> Result<()> {
@@ -124,7 +122,7 @@ impl Verified {
         let mut run = Run {
             file,
             streams,
-            length,
+            batch: PlanBatch::new(length)?,
             cursor: 0,
             hash: Sha256::new()?,
         };
@@ -165,7 +163,7 @@ impl Verified {
         for p in undo[skip..].iter().chain(&undo[..skip]) {
             run.payload(p)?;
         }
-        require(run.cursor == length, "short staged plan")?;
+        run.batch.finish()?;
         let hash = run.hash.finish()?;
         meter::phase("verify_plan")?;
         // Validate the exact index and both versions before the first

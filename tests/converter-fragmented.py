@@ -2,6 +2,7 @@
 """Real free-space pressure, without simulated bitmap edits or mounts."""
 from hashlib import file_digest, sha256
 from mmap import ACCESS_READ, mmap
+import os
 from pathlib import Path
 import re
 from struct import unpack_from
@@ -116,8 +117,10 @@ def reservation(log, free):
     return info, journal, ranges
 
 
-def exercise(ipg, error=None, expected=None, exclude=()):
+def exercise(ipg, error=None, expected=None, exclude=(), refined=None, full=False, moved=False):
     options = ['--image', image, '--ipg', str(ipg), *exclude]
+    if full:
+        options.append('--inode-policy=full')
     before = image.read_bytes()
     free = free_map()
     assert unpack_from('<I', before, 1036)[0] == len(free)
@@ -135,6 +138,25 @@ def exercise(ipg, error=None, expected=None, exclude=()):
         return
 
     info, journal, ranges = reservation(log, free)
+    bound = dict(re.findall(r'(\w+)=(\d+)', log.splitlines()[1]))
+    if refined is None:
+        assert 'initial_copy_blocks' not in bound
+    else:
+        initial, stale = refined
+        assert int(bound['initial_copy_blocks']) == initial
+        live = 2 if moved else 1
+        assert int(bound['table_live_blocks']) == live and int(bound['table_retained_blocks']) == 1
+        assert int(bound['table_read_blocks']) == 16-live and int(bound['table_stale_blocks']) == stale
+        target_live = 13 if full else live
+        assert int(info['copy_blocks']) == initial - min(16, ipg//4) + live + target_live + stale
+        assert int(info['scratch_blocks']) == int(info['copy_blocks']) + 2
+        # Independently project every feasible placement outside this J.
+        cuts = [f'--reserve-range={a}..{a+n}' for _, _, a, n in ranges]
+        plans = run(analyzer, *options, '--write-map', '--index-dir=/tmp', *cuts)
+        rows = [dict(re.findall(r'(\w+)=(\d+)', line)) for line in plans.splitlines()
+                if line.startswith('write_set=verified ')]
+        assert rows and all(int(row[k]) <= int(bound[k]) for row in rows
+                            for k in ('write_blocks', 'undo_blocks'))
     old = {b for x in starts() for b in range(x, x+4)}
     original = set(range(blocks)) - free
     for end in ('rollback', 'commit'):
@@ -166,8 +188,29 @@ def exercise(ipg, error=None, expected=None, exclude=()):
         for name in ('/data', '/alias'):
             assert run('debugfs', '-R', 'cat '+name, image).encode() == payload
         assert run('debugfs', '-R', 'stat /data', image) == run('debugfs', '-R', 'stat /alias', image)
+        if moved:
+            ino = int(re.search(r'Inode: (\d+)', run('debugfs', '-R', 'stat /i129', image))[1])
+            assert ino == 129 if end == 'rollback' else 10 < ino <= 128
     print(f"free={len(free)} gaps={info['gaps']} ipg={ipg} journal={len(journal)} "
           f"map={info['map_blocks']} spare={info['spare_blocks']} rollback and commit OK")
+
+
+def table_read_fault(required):
+    # Only the survey reads all three empty blocks after live block 10.
+    settings = dict(os.environ, LD_PRELOAD='/tmp/short-write.so',
+                    E4GR_AUDIT_READ_EIO='11', E4GR_AUDIT_TABLES='1')
+    before = image.stat().st_ctime_ns, sha256(image.read_bytes()).digest()
+    commands = [[analyzer, '--bootstrap-journal=auto']]
+    if required:
+        commands.append([converter, 'prepare', '--isolated'])
+    for cmd in commands:
+        p = sp.run([*cmd, '--image', image, '--ipg=256'], env=settings, text=True,
+                   capture_output=True, timeout=60)
+        assert p.returncode == int(required), p.stderr
+        assert ('audit_read_eio 45056' in p.stderr) == required
+        if required:
+            assert 'bootstrap read inode table at block 11' in p.stderr
+        assert before == (image.stat().st_ctime_ns, sha256(image.read_bytes()).digest())
 
 
 def small_cases():
@@ -182,12 +225,40 @@ def small_cases():
     fixture(376, 2, long=True)
     exercise(256, 'bootstrap table fragmentation', exclude=['--reserve-range=2400..2401'])
     exercise(256, expected=804)
+    fixture(145, 2, long=True)
+    exercise(256, 'bootstrap insufficient table space', 343)
+    fixture(145, 2, long=True, extra=True)
+    table_read_fault(True)
+    exercise(256, expected=344, refined=(109, 0))
     fixture(166, 2, long=True)
-    exercise(256, 'bootstrap insufficient table space', 385)
+    # The last byte of a free inode in an otherwise empty old table
+    # block still needs undo. Verify it byte for byte on rollback.
+    with image.open('r+b') as f:
+        f.seek(26*B-1)
+        f.write(b'\x81')
+    exercise(256, expected=385, refined=(109, 1))
     fixture(166, 2, long=True, extra=True)
+    table_read_fault(False)
     exercise(256, expected=386)
+    fixture(185, 2, long=True)
+    exercise(256, refined=(122, 0), full=True)
     fixture(175, 2)
     exercise(32)
+    fixture(58, 2)
+    exercise(32, 'bootstrap capacity', 121)
+    fixture(59, 2)
+    exercise(32, expected=123, refined=(44, 0))
+    fixture(82, 2)
+    debug(*(f'write /dev/null /i{i}' for i in range(14, 130)),
+          *(f'rm /i{i}' for i in range(14, 129)))
+    assert 'Inode: 129 ' in run('debugfs', '-R', 'stat /i129', image)
+    # Clear just the seven blocks of deleted records between the first
+    # live block and inode 129. Leave the high inode as a mandatory move.
+    with image.open('r+b') as f:
+        f.seek(11*B)
+        f.write(bytes(7*B))
+    run('e2fsck', '-fn', image)
+    exercise(32, expected=169, refined=(57, 0), moved=True)
 
 
 # More groups than fit in the old 1 MiB / 512 group cutoff. There is
@@ -253,17 +324,39 @@ def large_cases():
     common = ['--image', image, '--map-memory-mib=1']
     args = [analyzer, *common, '--bootstrap-journal=auto']
     prepare = [converter, 'prepare', *common, '--isolated', '--ipg=64', '--pause-before-commit']
-    large_fixture(6900, 1, 58300)
+    large_fixture(6900, 1, 55500)
     stamp = image.stat().st_ctime_ns
     with image.open('rb') as f:
         original = file_digest(f, 'sha256').digest()
-    reason = 'bootstrap table fragmentation: table_blocks=4 candidate_max_slots=612 required_tables=2050'
+    reason = 'after table scan: bootstrap table fragmentation: table_blocks=4 candidate_max_slots=1518 required_tables=2050'
     run(*args, '--ipg=64', error=reason)
     assert 'operation op=' not in run(*prepare, error=reason)
     with image.open('rb') as f:
         assert file_digest(f, 'sha256').digest() == original
     assert image.stat().st_ctime_ns == stamp
     print('2050 groups: excess singleton gaps, refused before first write')
+
+    # With 2800 more free blocks, the normal packing still fails (687
+    # slots), but smaller undo copies now leave room for every table.
+    large_fixture(6900, 1, 58300)
+    report = run(*args, '--ipg=64')
+    assert 'initial_copy_blocks=18947' in report and 'table_read_blocks=2049' in report
+    free = free_map()
+    info, journal, ranges = reservation(report, free)
+    assert int(info['copy_blocks']) == 16899 and len(journal) == 51449
+    manual = run(analyzer, *common, '--bootstrap-journal=18947', '--scratch-blocks=19437')
+    _, first, _ = reservation(manual, free)
+    assert capacity((free-first) | starts(), 4) == 687
+    slots = capacity((free-journal) | starts(), 4)
+    assert slots >= groups
+    log = run(*prepare)
+    assert 'paused PREPARED' in log
+    op = re.search(r'operation op=([0-9a-f]{32}) ', log)[1]
+    with image.open('rb') as f, mmap(f.fileno(), 0, access=ACCESS_READ) as data:
+        check_map(data, ranges, [r[2] for r in ranges[:2]])
+    assert 'cleaned phase=' in run(converter, 'rollback', '--image', image, '--isolated', '--op', op)
+    run('e2fsck', '-fn', image)
+    print(f'2050 groups: refined J={len(journal)} slots={slots} OK')
 
     large_fixture(1850, 3, 59100)
     exchange_tables()

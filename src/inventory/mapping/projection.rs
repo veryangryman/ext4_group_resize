@@ -14,6 +14,7 @@ use crate::{
     image::le,
     inventory::mark,
 };
+pub(crate) use edits::EDIT_RECORD;
 use edits::External;
 pub(super) use edits::{Expected, Memory};
 use order::Entries;
@@ -26,6 +27,8 @@ use std::{
 };
 
 type Block = [u8; 4096];
+pub(crate) const PAIR_RECORD: usize = Pair::SIZE;
+pub(crate) const RANGE_RECORD: usize = ranges::Run::SIZE;
 const INODE_UNINIT: u16 = 1;
 const BLOCK_UNINIT: u16 = 2;
 const INODE_ZEROED: u16 = 4;
@@ -463,7 +466,7 @@ impl Source<'_> {
                 for (&a, &b) in changes.assignments {
                     totals.writes.sample.pair(a, b)?;
                 }
-            } else if cfg!(test) {
+            } else if totals.writes.sample.capture_rows() {
                 totals
                     .writes
                     .sample
@@ -533,6 +536,10 @@ impl Source<'_> {
         #[cfg(any(test, feature = "converter"))]
         if crate::journal::merge::streaming() {
             totals.writes.sample.streaming = Some(crate::sample::capturing(key));
+        }
+        #[cfg(any(test, e4gr_v6))]
+        {
+            totals.writes.sample.feed = crate::sample::feed::selected(key);
         }
         let mut reader = Reader {
             source: self,
